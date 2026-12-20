@@ -12,6 +12,9 @@ pub enum TrackKind {
     Instrument,
     Audio,
     Drummer,
+    /// Aria: a sung line. Its regions hold notes and words; the voice (Cantor) sings them, and
+    /// the sound it makes plays in place of the notes (see `aria_track.rs`).
+    Aria,
     Bus,
     Output,
     /// Auxiliary channel strip: gets its sound from a bus, so it has no regions.
@@ -31,7 +34,7 @@ impl TrackKind {
     pub fn has_regions(self) -> bool {
         matches!(
             self,
-            Self::Instrument | Self::Audio | Self::Drummer | Self::ExternalMidi
+            Self::Instrument | Self::Audio | Self::Drummer | Self::ExternalMidi | Self::Aria
         )
     }
 }
@@ -109,6 +112,8 @@ pub struct Region {
     pub params: RegionParams,
     /// A Pattern or Drummer region: the settings its `notes` are made from.
     pub generated: Option<Generated>,
+    /// A region of an Aria track: the words and the voice that sing its notes.
+    pub aria: Option<crate::aria_voice::AriaPart>,
 }
 
 /// What makes the notes of a Pattern or Drummer region (see `pattern.rs`).
@@ -164,6 +169,14 @@ pub struct RegionParams {
     /// Crossfade with the audio region this one overlaps (Logic: Drag > X-Fade): it fades in
     /// over the overlap while the earlier region fades out, with the region's curve.
     pub crossfade: bool,
+
+    /// The region's own colour (Tinge): it keeps it when its track's colour changes. `None`: the
+    /// track's colour.
+    pub color: Option<Color32>,
+
+    /// Eddy: how many quarter notes the region repeats for after its end (0: no loop). The
+    /// repeats are played, bounced and exported as copies of the region (`Project::loop_repeats`).
+    pub loop_beats: f32,
 }
 
 /// Project Settings > Metronome: the click's level range in dB, and where it starts (the
@@ -944,6 +957,9 @@ pub struct Track {
     /// The physically modelled Electric Piano the track plays instead of its synth patch or
     /// SoundFont (it wins over a SoundFont).
     pub epiano: Option<EPianoUse>,
+    /// Deepwater, the sub bass the track plays (it wins over a Sampler, an Electric Piano and a
+    /// SoundFont).
+    pub deepwater: Option<DeepwaterUse>,
     /// The Drum Machine the track plays: sixteen pads on the keys 36 to 51 (it wins over the
     /// Sampler and a SoundFont).
     pub drums: Option<crate::drum_kit::DrumsUse>,
@@ -969,6 +985,23 @@ impl SamplerUse {
         Self {
             source,
             params: prowave_engine::sampler::defaults(),
+        }
+    }
+}
+
+/// Deepwater on a track: the one-shot it plays (none: the synthesized voice) and its dials (see
+/// `prowave_engine::deepwater::DEEPWATER_PARAMS`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeepwaterUse {
+    pub sample: Option<String>,
+    pub params: [f32; prowave_engine::deepwater::PARAMS],
+}
+
+impl Default for DeepwaterUse {
+    fn default() -> Self {
+        Self {
+            sample: None,
+            params: prowave_engine::deepwater::defaults(),
         }
     }
 }
@@ -1004,17 +1037,19 @@ impl Track {
     pub const MIN_HEIGHT: f32 = 0.5;
     pub const MAX_HEIGHT: f32 = 6.0;
 
-    /// A new track of `kind` with default settings and no regions: software instruments get
-    /// the Sampler, and every kind its own colour.
+    /// A new track of `kind` with default settings and no regions. A software instrument names
+    /// no instrument until one is chosen: it plays the built-in synth patch until then. Every
+    /// kind has its own colour.
     pub fn new(name: impl Into<String>, kind: TrackKind) -> Self {
         let (color, instrument) = match kind {
-            TrackKind::Instrument => (Color32::from_rgb(0x4e, 0xb0, 0x4a), Some("Sampler")),
+            TrackKind::Instrument => (Color32::from_rgb(0x4e, 0xb0, 0x4a), None),
             TrackKind::Drummer => (Color32::from_rgb(0xd9, 0xaa, 0x2a), Some("Drum Kit")),
             TrackKind::Audio => (Color32::from_rgb(0x3f, 0x5f, 0xc0), None),
             TrackKind::Aux => (Color32::from_rgb(0x2a, 0xa8, 0xa8), None),
             TrackKind::Folder => (Color32::from_rgb(0x88, 0x8c, 0x98), None),
             TrackKind::Vca => (Color32::from_rgb(0x9a, 0x6c, 0xd0), None),
             TrackKind::ExternalMidi => (Color32::from_rgb(0xd0, 0x84, 0x3c), None),
+            TrackKind::Aria => (Color32::from_rgb(0xd0, 0x5a, 0x8a), None),
             TrackKind::Bus | TrackKind::Output => (Color32::from_rgb(0x7a, 0x4f, 0xc0), None),
         };
         Self {
@@ -1046,6 +1081,7 @@ impl Track {
             soundfont: None,
             sampler: None,
             epiano: None,
+            deepwater: None,
             drums: None,
             icon: None,
             midi_channel: 1,
@@ -1157,6 +1193,9 @@ pub struct Project {
     pub tempo_changes: Vec<TempoPoint>,
     /// Marker track, sorted by beat (see [`Project::tidy_markers`]).
     pub markers: Vec<Marker>,
+    /// The region held with the Solo tool: while it is set only that region is heard (not saved,
+    /// not an undo step; see `spotlight.rs`).
+    pub spotlight: Option<(usize, usize)>,
     /// Time signature of the first bar. Later changes are in `sig_changes`.
     pub sig: (u8, u8),
     /// Signature track: signature changes after bar 1, sorted by bar (see
@@ -1240,6 +1279,34 @@ fn demo_notes(seed: u32, bars: f32, lo: u8, hi: u8) -> Vec<Note> {
 }
 
 impl Project {
+    /// A 12-bar MIDI arrangement for tests that need instruments, a drummer and audio.
+    /// Nova's startup demo has a different track order and length.
+    #[cfg(test)]
+    pub(crate) fn midi_fixture() -> Self {
+        use TrackKind::{Audio, Drummer, Instrument};
+        let mut p = Self::demo();
+        let tracks = [
+            ("Classic Electric Piano", Instrument, None),
+            ("Steinway Grand Piano", Instrument, None),
+            ("Analog Pad", Instrument, Some("Alchemy")),
+            ("Drummer", Drummer, Some("Drum Kit")),
+            ("Electric Bass", Audio, None),
+            ("Lead Vocal", Audio, None),
+        ];
+        for (i, (name, kind, patch)) in tracks.into_iter().enumerate() {
+            let t = &mut p.tracks[i];
+            t.name = name.into();
+            t.kind = kind;
+            t.instrument = patch;
+            t.icon = None;
+            let r = &mut t.regions[0];
+            r.name = name.into();
+            r.len_bars = 12.0;
+            r.notes = if kind == Audio { vec![] } else { demo_notes(i as u32 + 1, 12.0, 50, 76) };
+        }
+        p
+    }
+
     /// A new, empty project with one software instrument track (File > New).
     pub fn empty() -> Self {
         let mut p = Self::demo();
@@ -1258,7 +1325,7 @@ impl Project {
             volume_db: 0.0,
             pan: 0.0,
             inserts: vec![],
-            instrument: Some("Sampler"),
+            instrument: None,
             regions: vec![],
             params: TrackParams::default(),
             category: None,
@@ -1273,6 +1340,7 @@ impl Project {
             soundfont: None,
             sampler: None,
             epiano: None,
+            deepwater: None,
             drums: None,
             icon: None,
             summing_stack: false,
@@ -1328,6 +1396,7 @@ impl Project {
                 controls: Vec::new(),
                 folder: None,
                 generated: None,
+                aria: None,
                 audio: None,
                 params: RegionParams::default(),
             }],
@@ -1344,6 +1413,7 @@ impl Project {
             soundfont: None,
             sampler: None,
             epiano: None,
+            deepwater: None,
             drums: None,
             icon,
             summing_stack: false,
@@ -1453,6 +1523,7 @@ impl Project {
             groove_key: 0,
             tempo_changes: Vec::new(),
             markers: Vec::new(),
+            spotlight: None,
             sig_changes: Vec::new(),
             smpte_rate: prowave_engine::SmpteRate::Fps25,
             smpte_start: [1, 0, 0, 0],
@@ -1758,6 +1829,31 @@ impl Project {
         self.bar_to_beats(r.start_bar as f64 - 1.0 + r.len_bars as f64)
     }
 
+    /// Where a region's loop ends, in quarter notes: its own end when it does not loop.
+    pub fn region_loop_end_beats(&self, r: &Region) -> f64 {
+        self.region_end_beats(r) + f64::from(r.params.loop_beats.max(0.0))
+    }
+
+    /// The repeats of a looped region, each as the beat it starts at and how long of it plays in
+    /// quarter notes: whole copies, then a shorter last one when the loop ends part way through
+    /// a copy. Empty when the region does not loop.
+    pub fn loop_repeats(&self, r: &Region) -> Vec<(f64, f64)> {
+        const MOST: usize = 4096;
+        let len = self.region_len_beats(r);
+        let total = f64::from(r.params.loop_beats.max(0.0));
+        let mut out = Vec::new();
+        if len <= 1e-6 || total <= 1e-6 {
+            return out;
+        }
+        let start = self.region_start_beats(r);
+        let mut done = 0.0;
+        while total - done > 1e-6 && out.len() < MOST {
+            out.push((start + len + done, len.min(total - done)));
+            done += len;
+        }
+        out
+    }
+
     /// How long a region is, in quarter notes.
     pub fn region_len_beats(&self, r: &Region) -> f64 {
         self.region_end_beats(r) - self.region_start_beats(r)
@@ -1849,6 +1945,7 @@ impl Project {
             TrackKind::Folder => format!("Folder {n}"),
             TrackKind::Vca => format!("VCA {n}"),
             TrackKind::ExternalMidi => format!("External MIDI {n}"),
+            TrackKind::Aria => format!("Aria {n}"),
             TrackKind::Bus => format!("Bus {n}"),
             TrackKind::Output => format!("Output {n}"),
         };
@@ -1980,8 +2077,10 @@ impl Project {
         if !track.kind.has_regions() || track.kind == TrackKind::Audio {
             return None;
         }
+        // A drum track: a Drummer track, a Drum Machine, or a Library drum kit.
         let drums = track.kind == TrackKind::Drummer
-            || track.instrument.is_some_and(|i| i.contains("Drum"));
+            || track.drums.is_some()
+            || track.category.is_some_and(|c| c.contains("Drum"));
         let (name, source) = if drummer {
             (
                 "Drummer",
@@ -2002,6 +2101,7 @@ impl Project {
             audio: None,
             params: RegionParams::default(),
             generated: Some(Generated::new(source)),
+            aria: None,
         });
         let ri = track.regions.len() - 1;
         self.regenerate(ti, ri);
@@ -2025,9 +2125,37 @@ impl Project {
             audio: None,
             params: RegionParams::default(),
             generated: None,
+            aria: None,
         });
         self.song_rev += 1;
         Some(track.regions.len() - 1)
+    }
+
+    /// Adds an empty MIDI region of `len_bars` bars to track `ti`, starting at the bar
+    /// `start_bar` (1-based). This is what the Pencil tool draws on a MIDI track (Logic: Pencil
+    /// tool, click or drag on an empty stretch of a software or external MIDI track); the notes
+    /// are then drawn in the Piano Roll. Returns its index; `None` for a track that holds no
+    /// MIDI regions or for a region with no length.
+    pub fn add_midi_region(&mut self, ti: usize, start_bar: f32, len_bars: f32) -> Option<usize> {
+        let track = self.tracks.get_mut(ti)?;
+        if !track.kind.has_regions() || track.kind == TrackKind::Audio || len_bars <= 0.0 {
+            return None;
+        }
+        track.regions.push(Region {
+            name: track.name.clone(),
+            start_bar: start_bar.max(1.0),
+            len_bars,
+            notes: Vec::new(),
+            controls: Vec::new(),
+            folder: None,
+            audio: None,
+            params: RegionParams::default(),
+            generated: None,
+            aria: None,
+        });
+        let ri = track.regions.len() - 1;
+        self.song_rev += 1;
+        Some(ri)
     }
 
     /// Turns a generated region into an ordinary MIDI region with the notes it has now, which
@@ -2933,6 +3061,7 @@ mod tests {
                 controls: Vec::new(),
                 folder: None,
                 generated: None,
+                aria: None,
                 audio: Some(test_audio()),
                 params: RegionParams::default(),
             });
@@ -3106,7 +3235,7 @@ mod tests {
     #[test]
     fn new_tracks_have_the_defaults_of_their_kind() {
         let inst = Track::new("Inst 1", TrackKind::Instrument);
-        assert_eq!((inst.instrument, inst.regions.len()), (Some("Sampler"), 0));
+        assert_eq!((inst.instrument, inst.regions.len()), (None, 0));
         for kind in [TrackKind::Aux, TrackKind::Folder] {
             let t = Track::new("x", kind);
             assert!(t.instrument.is_none() && !kind.has_regions());
@@ -3169,7 +3298,7 @@ mod tests {
     }
     #[test]
     fn added_tracks_are_named_per_kind_selected_and_announced() {
-        let mut p = Project::demo();
+        let mut p = Project::midi_fixture();
         let (n, rev) = (p.tracks.len(), p.song_rev);
         let aux = p.add_track(TrackKind::Aux);
         assert_eq!((aux, p.selected_track, p.tracks.len()), (n, n, n + 1));
@@ -3190,7 +3319,7 @@ mod tests {
 
     #[test]
     fn channel_names_count_within_their_class() {
-        let mut p = Project::demo();
+        let mut p = Project::midi_fixture();
         let a1 = p.add_track(TrackKind::Aux);
         let a2 = p.add_track(TrackKind::Aux);
         let audio = p
@@ -3423,6 +3552,54 @@ mod tests {
             let t = p.add_track(kind);
             assert!(p.add_generated_region(t, true, 1.0).is_none(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_library_drum_kit_gets_a_drum_pattern_and_a_synth_patch_a_melodic_one() {
+        let mut p = Project::empty();
+        let kit = p.add_track(TrackKind::Instrument);
+        p.tracks[kit].category = Some("Drum Kit");
+        let r = p
+            .add_generated_region(kit, false, 1.0)
+            .expect("a MIDI track");
+        let got = p.tracks[kit].regions[r]
+            .generated
+            .as_ref()
+            .map(|g| g.source.clone());
+        assert_eq!(got, Some(Generator::Pattern(PatternParams::drums())));
+
+        let synth = p.add_track(TrackKind::Instrument);
+        p.tracks[synth].category = Some("Synthesizer");
+        let r = p
+            .add_generated_region(synth, false, 1.0)
+            .expect("a MIDI track");
+        let got = p.tracks[synth].regions[r]
+            .generated
+            .as_ref()
+            .map(|g| g.source.clone());
+        assert_eq!(got, Some(Generator::Pattern(PatternParams::melodic())));
+    }
+
+    #[test]
+    fn the_pencil_draws_an_empty_midi_region_on_a_midi_track_only() {
+        let mut p = Project::empty();
+        let synth = p.add_track(TrackKind::Instrument);
+        let rev = p.song_rev;
+        let r = p
+            .add_midi_region(synth, 3.0, 2.0)
+            .expect("a MIDI track takes a region");
+        let region = &p.tracks[synth].regions[r];
+        assert!(region.notes.is_empty() && region.generated.is_none() && region.audio.is_none());
+        assert_eq!((region.start_bar, region.len_bars), (3.0, 2.0));
+        assert_eq!(region.name, p.tracks[synth].name);
+        assert_ne!(p.song_rev, rev, "the engine is told about the new region");
+
+        // Audio and bus tracks take no MIDI region, and an empty region is no region.
+        let audio = p.add_track(TrackKind::Audio);
+        assert!(p.add_midi_region(audio, 1.0, 1.0).is_none());
+        let aux = p.add_track(TrackKind::Aux);
+        assert!(p.add_midi_region(aux, 1.0, 1.0).is_none());
+        assert!(p.add_midi_region(synth, 1.0, 0.0).is_none());
     }
 
     #[test]

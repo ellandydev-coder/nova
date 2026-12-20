@@ -71,6 +71,8 @@ pub struct Recorder {
     played: Vec<(f64, LiveNote)>,
     /// The transport was running at the last frame.
     was_playing: bool,
+    /// Whether the count-in has started in this session (to distinguish before/after).
+    count_in: crate::count_in::CountIn,
 }
 
 impl Recorder {
@@ -90,8 +92,12 @@ const MAX_PLAYED: usize = 20_000;
 /// The track to record on: an armed one (R button), else the selected one if it is an
 /// instrument, else the first instrument.
 fn record_track(p: &Project) -> Option<usize> {
-    let is_midi =
-        |t: &crate::model::Track| matches!(t.kind, TrackKind::Instrument | TrackKind::ExternalMidi);
+    let is_midi = |t: &crate::model::Track| {
+        matches!(
+            t.kind,
+            TrackKind::Instrument | TrackKind::ExternalMidi | TrackKind::Aria
+        )
+    };
     p.tracks
         .iter()
         .position(|t| t.rec && is_midi(t))
@@ -106,7 +112,8 @@ fn record_track(p: &Project) -> Option<usize> {
 
 /// Call once per frame with the notes played since the last one.
 pub fn update(rec: &mut Recorder, p: &mut Project, input: &[LiveNote]) -> Outcome {
-    let want = p.recording && p.playing && !p.counting_in;
+    let active = rec.active();
+    let want = crate::count_in::wants_recording(p, &mut rec.count_in, active);
     remember_played(rec, p, input, want);
     let pedal_before = rec.pedal;
     for ev in input {
@@ -222,6 +229,7 @@ pub fn capture(rec: &mut Recorder, p: &mut Project) -> Option<(usize, usize)> {
         controls,
         folder: None,
         generated: None,
+        aria: None,
         audio: None,
         params: RegionParams::default(),
     });
@@ -272,6 +280,7 @@ fn start(rec: &mut Recorder, p: &mut Project, pedal: u8) -> Outcome {
         }],
         folder: None,
         generated: None,
+        aria: None,
         audio: None,
         params: RegionParams::default(),
     });
@@ -459,6 +468,7 @@ mod tests {
 
     fn project() -> Project {
         let mut p = Project::empty();
+        p.count_in = false;
         p.tracks.truncate(1);
         p.tracks[0].regions.clear();
         p
@@ -554,6 +564,7 @@ mod tests {
     #[test]
     fn record_needs_an_instrument_track() {
         let mut p = Project::empty();
+        p.count_in = false;
         p.tracks.clear();
         p.recording = true;
         p.playing = true;
@@ -705,6 +716,7 @@ mod tests {
     #[test]
     fn a_region_that_moved_is_never_written_into() {
         let mut p = Project::empty();
+        p.count_in = false;
         p.tracks.truncate(1);
         p.tracks[0].regions.clear();
         let mut other = Track::new("Other", TrackKind::Instrument);
@@ -716,6 +728,7 @@ mod tests {
             controls: Vec::new(),
             folder: None,
             generated: None,
+            aria: None,
             audio: None,
             params: RegionParams::default(),
         });
@@ -762,6 +775,42 @@ mod tests {
         p.counting_in = true;
         assert_eq!(update(&mut rec, &mut p, &[]), Outcome::Nothing);
         assert!(!rec.active());
+        p.counting_in = false;
+        assert!(matches!(
+            update(&mut rec, &mut p, &[]),
+            Outcome::Started(..)
+        ));
+    }
+
+    #[test]
+    fn an_aborted_count_in_does_not_start_the_next_recording_early() {
+        let mut p = project();
+        p.count_in = true;
+        let mut rec = Recorder::default();
+
+        // First attempt: the count-in starts, then the user stops before a take begins.
+        p.recording = true;
+        p.playing = true;
+        p.counting_in = true;
+        assert_eq!(update(&mut rec, &mut p, &[]), Outcome::Nothing);
+        p.playing = false;
+        p.recording = false;
+        assert_eq!(update(&mut rec, &mut p, &[]), Outcome::Nothing);
+
+        // The next attempt, in the frame before sync sends CountIn, must still wait.
+        p.recording = true;
+        p.playing = true;
+        p.counting_in = false;
+        assert_eq!(
+            update(&mut rec, &mut p, &[]),
+            Outcome::Nothing,
+            "a stale count-in must not start a take"
+        );
+        assert!(!rec.active());
+
+        // It starts only when the new count-in has finished.
+        p.counting_in = true;
+        assert_eq!(update(&mut rec, &mut p, &[]), Outcome::Nothing);
         p.counting_in = false;
         assert!(matches!(
             update(&mut rec, &mut p, &[]),

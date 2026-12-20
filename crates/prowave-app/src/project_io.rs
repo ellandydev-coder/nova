@@ -36,6 +36,7 @@ fn kind_to_doc(k: TrackKind) -> TrackKindDoc {
         TrackKind::Folder => TrackKindDoc::Folder,
         TrackKind::Vca => TrackKindDoc::Vca,
         TrackKind::ExternalMidi => TrackKindDoc::ExternalMidi,
+        TrackKind::Aria => TrackKindDoc::Aria,
     }
 }
 
@@ -50,6 +51,7 @@ fn kind_from_doc(k: TrackKindDoc) -> TrackKind {
         TrackKindDoc::Folder => TrackKind::Folder,
         TrackKindDoc::Vca => TrackKind::Vca,
         TrackKindDoc::ExternalMidi => TrackKind::ExternalMidi,
+        TrackKindDoc::Aria => TrackKind::Aria,
     }
 }
 
@@ -105,6 +107,7 @@ fn flex_from_doc(d: &prowave_project::FlexDoc, original: AudioFile) -> crate::fl
     crate::flex_edit::FlexEdit {
         markers,
         pitch,
+        keep_formants: d.keep_formants,
         ..crate::flex_edit::FlexEdit::new(original, mode)
     }
 }
@@ -139,9 +142,6 @@ pub(crate) fn builtin_name(s: &str) -> Option<&'static str> {
     for c in CATEGORIES {
         if c.name == s {
             return Some(c.name);
-        }
-        if c.instrument == Some(s) {
-            return c.instrument;
         }
         if let Some(fx) = c.fx.iter().find(|f| **f == s) {
             return Some(fx);
@@ -509,6 +509,10 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
             sampler: t.sampler.as_ref().map(sampler_doc),
             epiano: t.epiano.map(|e| e.params.to_vec()),
             drums: t.drums.as_ref().map(drums_doc),
+            deepwater: t.deepwater.as_ref().map(|d| prowave_project::DeepwaterDoc {
+                sample: d.sample.clone().unwrap_or_default(),
+                params: d.params.to_vec(),
+            }),
             icon: t.icon.map(|k| k.name().to_string()),
             input: match t.input {
                 InputSource::Mono(c) | InputSource::Stereo(c) => c,
@@ -595,7 +599,9 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
                     }),
                     // A Flex edit is saved as the recording plus the edit, never the sound
                     // made from it.
-                    audio: r.audio.as_ref().map(|a| {
+                    // An Aria region's sound is made from its notes and words, so only those
+                    // are saved.
+                    audio: r.audio.as_ref().filter(|_| r.aria.is_none()).map(|a| {
                         let file = a.flex.as_ref().map_or(&a.file, |f| &f.original);
                         by_source
                             .entry(file.path.clone())
@@ -622,8 +628,10 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
                                     semitones: p.semitones,
                                 })
                                 .collect(),
+                            keep_formants: f.keep_formants,
                         }
                     }),
+                    aria: r.aria.as_ref().map(aria_to_doc),
                     audio_start: r.audio.as_ref().map_or(0, |a| a.start_frame),
                     audio_frames: r.audio.as_ref().and_then(|a| a.len_frames),
                     mute: r.params.mute,
@@ -636,6 +644,11 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
                     fade_curve: curve_name(r.params.fade_curve).into(),
                     reverse: r.params.reverse,
                     crossfade: r.params.crossfade,
+
+                    color: r.params.color.map(|c| [c.r(), c.g(), c.b()]),
+
+                    loop_beats: r.params.loop_beats,
+
                     pattern: match r.generated.as_ref().map(|g| &g.source) {
                         Some(Generator::Pattern(p)) => Some(pattern_to_doc(p)),
                         _ => None,
@@ -781,7 +794,53 @@ fn folder_from_doc(r: &RegionDoc) -> Option<TakeFolder> {
     })
 }
 
+fn aria_to_doc(a: &crate::aria_voice::AriaPart) -> prowave_project::AriaDoc {
+    prowave_project::AriaDoc {
+        lyrics: a.lyrics.clone(),
+        female: a.voice.female,
+        child: a.voice.child,
+        vibrato_depth: a.voice.vibrato_depth,
+        vibrato_rate: a.voice.vibrato_rate,
+        breathiness: a.voice.breathiness,
+        brightness: a.voice.brightness,
+        ring: a.voice.ring,
+    }
+}
+
+/// An Aria region from its file: the words cut to a sane length, the voice put into range, and
+/// its sound not made yet (it is made when the project opens).
+fn aria_from_doc(d: &prowave_project::AriaDoc) -> crate::aria_voice::AriaPart {
+    crate::aria_voice::AriaPart {
+        lyrics: d
+            .lyrics
+            .chars()
+            .take(crate::aria_voice::MAX_LYRIC_CHARS)
+            .collect(),
+        voice: crate::aria_voice::AriaVoice {
+            female: d.female,
+            child: d.child,
+            vibrato_depth: d.vibrato_depth,
+            vibrato_rate: d.vibrato_rate,
+            breathiness: d.breathiness,
+            brightness: d.brightness,
+            ring: d.ring,
+        }
+        .clamped(),
+        rendered: 0,
+    }
+}
+
 pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Project, Vec<String>) {
+    from_doc_by(doc, &|zip_path| media_dir.join(zip_path), ctx)
+}
+
+/// [`from_doc`] with `resolve` telling where each of the document's media paths (`media/…`) is on
+/// disk: the recovery copies keep their audio where it is instead of in a folder of its own.
+pub fn from_doc_by(
+    doc: &ProjectDoc,
+    resolve: &dyn Fn(&str) -> PathBuf,
+    ctx: &egui::Context,
+) -> (Project, Vec<String>) {
     let mut warnings = Vec::new();
     let mut opened: HashMap<String, Option<AudioFile>> = HashMap::new();
     let mut tracks = Vec::new();
@@ -797,7 +856,7 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
                 }
                 Some(zip_path) => {
                     let file = opened.entry(zip_path.clone()).or_insert_with(|| {
-                        match AudioFile::open(media_dir.join(zip_path)) {
+                        match AudioFile::open(resolve(zip_path)) {
                             Ok(f) => Some(f),
                             Err(e) => {
                                 warnings.push(format!("{}: {e}", zip_path));
@@ -844,6 +903,7 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
                     .collect(),
                 folder: None,
                 generated: generated_from_doc(r),
+                aria: r.aria.as_ref().map(aria_from_doc),
                 audio,
                 params: RegionParams {
                     mute: r.mute,
@@ -856,6 +916,12 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
                     fade_curve: curve_from_name(&r.fade_curve),
                     reverse: r.reverse,
                     crossfade: r.crossfade,
+
+                    color: r
+                        .color
+                        .map(|[red, green, blue]| Color32::from_rgb(red, green, blue)),
+
+                    loop_beats: finite_in(r.loop_beats, 0.0, MAX_LOOP_BEATS, 0.0),
                 },
             };
             // A take folder's notes are what its comp plays.
@@ -902,6 +968,10 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
             sampler: sampler_of(t),
             epiano: epiano_of(t),
             drums: drums_of(t),
+            deepwater: t.deepwater.as_ref().map(|d| crate::model::DeepwaterUse {
+                sample: Some(d.sample.clone()).filter(|s| !s.is_empty()),
+                params: prowave_engine::deepwater::clamp(&d.params),
+            }),
             icon: t
                 .icon
                 .as_deref()
@@ -1290,6 +1360,9 @@ fn sampler_of(t: &TrackDoc) -> Option<crate::model::SamplerUse> {
 
 /// The Electric Piano a saved track plays: its dials, put into range (missing ones start at
 /// their defaults).
+/// The longest loop a region takes from a project file, in quarter notes (1024 bars of 4/4).
+const MAX_LOOP_BEATS: f32 = 4096.0;
+
 fn epiano_of(t: &TrackDoc) -> Option<crate::model::EPianoUse> {
     let saved = t.epiano.as_ref()?;
     let mut params = prowave_engine::epiano::defaults();
@@ -1308,7 +1381,7 @@ fn port_name(name: &Option<String>) -> Option<String> {
 }
 
 /// Root of all extracted project media.
-fn media_root() -> PathBuf {
+pub fn media_root() -> PathBuf {
     std::env::temp_dir().join("prowave-media")
 }
 
@@ -1333,7 +1406,7 @@ fn input_source(channel: u16, stereo: bool) -> InputSource {
 }
 
 /// This process's media folder (`<temp>/prowave-media/<pid>`), removed on exit.
-fn session_media_dir() -> PathBuf {
+pub fn session_media_dir() -> PathBuf {
     media_root().join(std::process::id().to_string())
 }
 
@@ -1359,8 +1432,9 @@ pub fn remove_session_media() {
     }
 }
 
-/// On launch: delete media left by sessions that crashed more than `max_age` ago.
-pub fn remove_stale_media(max_age: std::time::Duration) {
+/// On launch: delete media left by sessions that crashed more than `max_age` ago, except the
+/// folders in `keep` (the audio of recovery copies, see `tidemark`).
+pub fn remove_stale_media(max_age: std::time::Duration, keep: &[PathBuf]) {
     let Ok(entries) = std::fs::read_dir(media_root()) else {
         return;
     };
@@ -1371,7 +1445,7 @@ pub fn remove_stale_media(max_age: std::time::Duration) {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > max_age);
-        if old && e.path() != session_media_dir() {
+        if old && e.path() != session_media_dir() && !keep.contains(&e.path()) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -1462,7 +1536,7 @@ pub(crate) mod tests {
     fn track_icons_the_master_strip_and_hidden_header_parts_are_saved() {
         use crate::model::HeaderPart;
         use crate::track_icons::IconKind;
-        let mut p = Project::demo();
+        let mut p = Project::midi_fixture();
         p.tracks[0].icon = Some(IconKind::Guitar);
         p.show_master_track = true;
         p.header_hidden = vec![HeaderPart::Pan, HeaderPart::Volume];
@@ -1678,6 +1752,81 @@ pub(crate) mod tests {
         doc.tracks[0].fx[0].ir_file = None;
         let (o, _) = from_doc(&doc, Path::new("."), &egui::Context::default());
         assert_eq!(o.tracks[0].inserts[0].ir_file, None);
+    }
+
+    #[test]
+    fn a_plumbline_is_saved_with_its_settings() {
+        use crate::model::Insert;
+        let mut tune = Insert::new(prowave_engine::FxKind::Plumbline);
+        tune.params[0] = 10.0; // A
+        tune.params[1] = 2.0; // minor
+        tune.params[3] = 0.0; // retune at once
+        let mut p = Project::empty();
+        p.tracks[0].inserts = vec![tune];
+        let (doc, _) = to_doc(&p);
+        let (q, _) = from_doc(&doc, Path::new("."), &egui::Context::default());
+        assert_eq!(q.tracks[0].inserts, vec![tune]);
+    }
+
+    #[test]
+    fn an_aria_regions_words_and_voice_are_saved_and_its_sound_is_made_again() {
+        use crate::aria_voice::{AriaPart, AriaVoice};
+        use crate::model::{Note, Region, RegionParams};
+        let mut p = Project::empty();
+        let ti = p.add_track(TrackKind::Aria);
+        p.tracks[ti].regions.push(Region {
+            name: "Verse".into(),
+            start_bar: 2.0,
+            len_bars: 2.0,
+            notes: vec![Note {
+                start: 0.0,
+                len: 1.0,
+                pitch: 60,
+                vel: 90,
+            }],
+            controls: Vec::new(),
+            folder: None,
+            audio: None,
+            params: RegionParams::default(),
+            generated: None,
+            aria: Some(AriaPart {
+                lyrics: "hello + world".into(),
+                voice: AriaVoice {
+                    female: 40.0,
+                    ring: 70.0,
+                    ..AriaVoice::default()
+                },
+                // The sound was made; it is not saved, and made again.
+                rendered: 77,
+            }),
+        });
+        let (doc, _) = to_doc(&p);
+        assert_eq!(doc.tracks[ti].kind, prowave_project::TrackKindDoc::Aria);
+        assert_eq!(
+            doc.tracks[ti].regions[0].audio, None,
+            "the sound is not saved"
+        );
+        let (q, warnings) = from_doc(&doc, Path::new("."), &egui::Context::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(q.tracks[ti].kind, TrackKind::Aria);
+        let r = &q.tracks[ti].regions[0];
+        let a = r.aria.as_ref().expect("the words and voice come back");
+        assert_eq!(a.lyrics, "hello + world");
+        assert_eq!((a.voice.female, a.voice.ring), (40.0, 70.0));
+        assert_eq!(a.rendered, 0, "not made yet");
+        assert!(r.audio.is_none());
+        assert_eq!(r.notes.len(), 1);
+        // A file with wild numbers and a huge text is tamed.
+        let mut doc = doc;
+        let d = doc.tracks[ti].regions[0].aria.as_mut().unwrap();
+        d.female = f32::NAN;
+        d.vibrato_rate = 1.0e9;
+        d.lyrics = "la ".repeat(100_000);
+        let (w, _) = from_doc(&doc, Path::new("."), &egui::Context::default());
+        let a = w.tracks[ti].regions[0].aria.as_ref().unwrap();
+        assert_eq!(a.voice.female, 0.0);
+        assert_eq!(a.voice.vibrato_rate, 9.0);
+        assert_eq!(a.lyrics.chars().count(), crate::aria_voice::MAX_LYRIC_CHARS);
     }
 
     #[test]
@@ -2040,6 +2189,7 @@ pub(crate) mod tests {
                 .as_mut()
                 .unwrap();
             f.markers = crate::flex_edit::markers_from([(0.1, 0.15), (0.3, 0.32)]);
+            f.keep_formants = true;
             f.pitch = vec![prowave_engine::PitchShift {
                 start: 0.0,
                 end: 0.2,
@@ -2061,6 +2211,7 @@ pub(crate) mod tests {
         assert_eq!((f.markers[1].src, f.markers[1].dst), (0.3, 0.32));
         assert_eq!(f.pitch.len(), 1);
         assert_eq!(f.pitch[0].semitones, -1.5);
+        assert!(f.keep_formants, "Keep Formants is saved");
         // The recording was saved (not the made file), and the sound is made again.
         assert_eq!(a.file.path, f.original.path);
         assert_eq!(f.rendered, 0);
@@ -2318,6 +2469,7 @@ pub(crate) mod tests {
                     semitones: 1.0,
                 },
             ],
+            keep_formants: false,
         };
         let f = flex_from_doc(&doc, original);
         assert_eq!(f.mode, prowave_engine::FlexMode::default());
@@ -2785,7 +2937,7 @@ pub(crate) mod tests {
 
         // A format a later version adds, or a damaged state, never stops a project opening.
         let mut odd = doc.clone();
-        odd.tracks[0].fx[1].plugin.as_mut().unwrap().format = "LV2".into();
+        odd.tracks[0].fx[1].plugin.as_mut().unwrap().format = "Future Format".into();
         odd.master_fx[0].plugin.as_mut().unwrap().state = "not hexadecimal".into();
         let (r, _) = from_doc(&odd, here.0, &here.1);
         assert_eq!(
@@ -2937,6 +3089,48 @@ mod stack_io_tests {
                 ("E".to_string(), 0, false, 0, 0),
             ]
         );
+    }
+
+    #[test]
+    fn a_deepwater_track_is_saved_with_its_dials_and_odd_saves_are_put_right() {
+        use crate::model::DeepwaterUse;
+        use prowave_engine::deepwater as dw;
+        let mut p = Project::demo();
+        let mut params = dw::defaults();
+        params[dw::DEEPWATER_DECAY] = 3.5;
+        params[dw::DEEPWATER_DRIVE] = 0.8;
+        p.tracks[0].deepwater = Some(DeepwaterUse {
+            sample: Some("kick.wav".into()),
+            params,
+        });
+        let (doc, _) = to_doc(&p);
+        let saved = doc.tracks[0].deepwater.as_ref().expect("saved");
+        assert_eq!(saved.sample, "kick.wav");
+        assert_eq!(saved.params.len(), dw::PARAMS);
+        let dir = tempfile::tempdir().unwrap();
+        let (q, _) = from_doc(&doc, dir.path(), &egui::Context::default());
+        assert_eq!(q.tracks[0].deepwater.as_ref().unwrap().params, params);
+        assert_eq!(
+            q.tracks[0].deepwater.as_ref().unwrap().sample.as_deref(),
+            Some("kick.wav")
+        );
+
+        // A short list, a value out of range and a NaN: kept in range, the rest at their start.
+        let mut odd = doc.clone();
+        odd.tracks[0].deepwater = Some(prowave_project::DeepwaterDoc {
+            sample: String::new(),
+            params: vec![9999.0, f32::NAN],
+        });
+        let (r, _) = from_doc(&odd, dir.path(), &egui::Context::default());
+        let d = r.tracks[0].deepwater.as_ref().unwrap();
+        assert_eq!(d.sample, None);
+        assert_eq!(d.params[0], dw::DEEPWATER_PARAMS[0].hi);
+        assert_eq!(d.params[1], dw::defaults()[1]);
+        assert_eq!(d.params[2], dw::defaults()[2]);
+
+        odd.tracks[0].deepwater = None;
+        let (n, _) = from_doc(&odd, dir.path(), &egui::Context::default());
+        assert!(n.tracks[0].deepwater.is_none());
     }
 
     #[test]

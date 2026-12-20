@@ -494,7 +494,7 @@ mod tests {
 
     #[test]
     fn demo_tracks_map_to_their_instrument_family() {
-        let p = Project::demo();
+        let p = Project::midi_fixture();
         let by_name = |n: &str| p.tracks.iter().find(|t| t.name == n).map(synth_patch);
         assert_eq!(by_name("Drummer").map(|x| x.kit), Some(Kit::Acoustic));
         assert_eq!(by_name("Electric Bass").map(|x| x.wave_a), Some(Wave::Saw));

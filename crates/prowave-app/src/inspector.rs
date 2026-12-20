@@ -57,6 +57,18 @@ fn soundfont_label(sf: &SoundFontUse) -> String {
     }
 }
 
+/// The `drumkit.xml` to play for what the user picked: an archive is unpacked first.
+fn hydrogen_kit_file(path: &std::path::Path) -> Result<String, String> {
+    let file = if crate::hydrogen_archive::is_archive(path) {
+        let into = crate::hydrogen_archive::kits_dir()
+            .ok_or_else(|| "there is no folder to unpack the drum kit into".to_string())?;
+        crate::hydrogen_archive::unpack(path, &into)?
+    } else {
+        path.to_path_buf()
+    };
+    Ok(file.to_string_lossy().into_owned())
+}
+
 /// Gives track `ti` the SoundFont or Hydrogen drum kit at `path`, playing its first preset.
 fn use_soundfont_file(p: &mut Project, ti: usize, path: String) {
     // Read the file again, even if it was loaded before.
@@ -79,6 +91,7 @@ fn use_soundfont_file(p: &mut Project, ti: usize, path: String) {
     p.tracks[ti].epiano = None;
     p.tracks[ti].sampler = None;
     p.tracks[ti].drums = None;
+    p.tracks[ti].deepwater = None;
 }
 
 /// The Sampler's dials as inspector rows: dial, name, drag steps per unit and range in steps.
@@ -131,6 +144,7 @@ fn use_sampler(p: &mut Project, ti: usize, source: crate::sampler_load::SamplerS
     p.tracks[ti].soundfont = None;
     p.tracks[ti].epiano = None;
     p.tracks[ti].drums = None;
+    p.tracks[ti].deepwater = None;
 }
 
 /// The Sampler's rows under the instrument row: its three dials, and for a single audio file its
@@ -994,8 +1008,10 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                 let piano = p.tracks[ti].epiano;
                 let sampler = p.tracks[ti].sampler.clone();
                 let has_drums = p.tracks[ti].drums.is_some();
+                let has_deepwater = p.tracks[ti].deepwater.is_some();
                 let shown = match (&current, piano) {
                     _ if has_drums => tr("Drum Machine").to_string(),
+                    _ if has_deepwater => "Deepwater".to_string(),
                     _ if sampler.is_some() => {
                         let name = sampler
                             .as_ref()
@@ -1020,11 +1036,19 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                             ui.close();
                         }
                         if ui.button(tr("Choose Hydrogen Drum Kit…")).clicked() {
+                            // A kit is a downloaded `.h2drumkit` archive, or the `drumkit.xml`
+                            // of one that is already unpacked.
                             if let Some(path) = crate::rfd::FileDialog::new()
-                                .add_filter("Hydrogen drum kit", &["xml", "XML"])
+                                .add_filter("Hydrogen drum kit", &["h2drumkit", "xml"])
                                 .pick_file()
                             {
-                                use_soundfont_file(p, ti, path.to_string_lossy().into_owned());
+                                match hydrogen_kit_file(&path) {
+                                    Ok(file) => use_soundfont_file(p, ti, file),
+                                    Err(e) => {
+                                        tracing::warn!("{e}");
+                                        s.status = Some(e);
+                                    }
+                                }
                             }
                             ui.close();
                         }
@@ -1033,11 +1057,32 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                             p.tracks[ti].soundfont = None;
                             p.tracks[ti].sampler = None;
                             p.tracks[ti].drums = None;
+                            p.tracks[ti].deepwater = None;
                             ui.close();
+                        }
+                        if ui.button("Deepwater").clicked() {
+                            p.tracks[ti].deepwater = Some(crate::model::DeepwaterUse::default());
+                            p.tracks[ti].epiano = None;
+                            p.tracks[ti].soundfont = None;
+                            p.tracks[ti].sampler = None;
+                            p.tracks[ti].drums = None;
+                            s.show_deepwater = Some(ti);
+                            ui.close();
+                        }
+                        if has_deepwater {
+                            if ui.button(tr("Edit Deepwater…")).clicked() {
+                                s.show_deepwater = Some(ti);
+                                ui.close();
+                            }
+                            if ui.button(tr("Remove Deepwater")).clicked() {
+                                p.tracks[ti].deepwater = None;
+                                ui.close();
+                            }
                         }
                         ui.separator();
                         if ui.button(tr("Drum Machine")).clicked() {
                             p.tracks[ti].drums = Some(crate::drum_kit::DrumsUse::new());
+                            p.tracks[ti].deepwater = None;
                             p.tracks[ti].sampler = None;
                             p.tracks[ti].epiano = None;
                             p.tracks[ti].soundfont = None;
@@ -1058,7 +1103,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                         ui.menu_button(tr("Sampler"), |ui| {
                             use crate::sampler_load::SamplerSource;
                             if ui.button(tr("Load SFZ Instrument…")).clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
+                                if let Some(path) = crate::rfd::FileDialog::new()
                                     .add_filter("SFZ", &["sfz", "SFZ"])
                                     .pick_file()
                                 {
@@ -1067,7 +1112,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                                 ui.close();
                             }
                             if ui.button(tr("Load EXS Instrument…")).clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
+                                if let Some(path) = crate::rfd::FileDialog::new()
                                     .add_filter("EXS", &["exs", "EXS"])
                                     .pick_file()
                                 {
@@ -1076,7 +1121,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                                 ui.close();
                             }
                             if ui.button(tr("Load Audio File (Quick Sampler)…")).clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
+                                if let Some(path) = crate::rfd::FileDialog::new()
                                     .add_filter(
                                         "Audio",
                                         &["wav", "aif", "aiff", "flac", "ogg", "mp3", "caf", "m4a"],

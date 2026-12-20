@@ -4,15 +4,27 @@
 #[global_allocator]
 static ALLOC_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 mod apple_loops;
+mod aria_track;
+mod aria_voice;
 mod audio_prefs;
 mod audio_rec;
 mod automation;
 mod bench;
 mod bounce;
+mod capstone_ui;
+mod channel_eq_ui;
+mod chartroom;
+mod chorus_ui;
 mod clock_follow;
 mod clock_in;
+mod compressor_ui;
+mod count_in;
+mod crest;
+mod deepwater_ui;
 mod drum_kit;
 mod drum_machine_ui;
+mod ebbtide;
+mod eddy;
 mod engine_sync;
 mod event_list;
 mod file_browser;
@@ -24,14 +36,21 @@ mod graphics;
 mod groove;
 mod group_editor;
 mod groups;
+mod helm;
+mod hornet_ui;
 mod hosted_plugins;
+mod hydrogen_archive;
 mod i18n;
 mod import;
+mod inkwave;
 mod inspector;
 mod ir_files;
+mod lantern;
 mod library;
 mod logicx;
 mod logicx_import;
+mod lookout_ui;
+mod lookalike;
 mod marker_track;
 mod menus;
 mod midi_file;
@@ -41,6 +60,7 @@ mod midi_in;
 mod midi_out;
 mod mixer;
 mod model;
+mod mooring;
 mod mtc_in;
 mod musical_typing;
 mod native_menu;
@@ -51,31 +71,47 @@ mod pattern;
 mod piano_roll;
 mod plugin_manager;
 mod plugin_picker;
+mod plugin_ui_prefs;
 mod plugins;
+mod plumbline_ui;
 mod project_io;
 mod project_settings;
 mod recent_files;
 mod recorder;
+mod redraw;
 mod region_edit;
 mod rex_import;
+mod ripplegrid;
+mod ruler_marks;
 mod sampler_load;
 mod score;
 mod score_export;
 mod score_import;
 mod scripter;
+mod semaphore;
+mod shelf_kit;
+mod shelf_sort;
+mod shelf_ui;
 mod side_panes;
 mod signature_track;
+mod skimmer_ui;
 mod smart_tempo;
 mod soundfonts;
 mod space_designer_ui;
+mod spotlight;
 mod stack_dialog;
 mod start_screen;
 mod step_editor;
+mod swell;
 mod sync_menu;
 mod sysex;
 mod takes;
+mod tape_delay_ui;
 mod tempo_track;
 mod theme;
+mod tidegauge_ui;
+mod tidemark;
+mod tinge;
 mod tooltips;
 mod track_dialogs;
 mod track_icons;
@@ -86,10 +122,18 @@ mod transport;
 mod ui_scale;
 #[cfg(test)]
 mod ui_test;
+mod undertow;
 mod undo;
 mod undo_history;
 mod updater;
 mod vamp;
+mod vortex_ui;
+mod waterline;
+
+mod whirlpool;
+
+mod waymarks;
+
 mod widgets;
 mod window_chrome;
 
@@ -153,6 +197,15 @@ pub struct UiState {
     /// Capture Recording was asked for.
     pub capture_cmd: bool,
     pub show_quick_help: bool,
+
+    /// Help > Logic-style Key Commands…: the key list window (Helm).
+    pub show_key_commands: bool,
+
+    /// Help > Allow Control by Other Programs: the control interface (Semaphore) is on.
+    pub control_on: bool,
+
+    /// The note editor for audio (Crest).
+    pub crest: crest::CrestState,
     pub show_toolbar: bool,
     /// The Note Pad.
     pub show_notes: bool,
@@ -211,6 +264,7 @@ pub struct UiState {
     pub score_heard: Option<(u8, f64)>,
     /// Flex Time and Flex Pitch work running in the background.
     pub flex: flex_edit::FlexState,
+    pub aria: aria_track::AriaState,
     /// The audio Groove Track's hits being read.
     pub groove: groove::GrooveState,
     /// File > Import > MIDI File… or Export > Selection as MIDI File…, run after the menus.
@@ -251,6 +305,10 @@ pub struct UiState {
     pub file_cmd: Option<file_commands::FileCmd>,
     /// A New / Open waiting for the answer to the "save changes?" prompt.
     pub ask_save: Option<file_commands::FileCmd>,
+    /// Inkwave: Paint Image to Audio, its dialog and the paintings running.
+    pub inkwave: inkwave::InkwaveState,
+    /// Lookout: the Spectrogram window.
+    pub lookout: lookout_ui::LookoutView,
     /// True while the "revert to the last saved version?" prompt is showing.
     pub ask_revert: bool,
     /// The project picked in File > Open Recent, until `App` has opened it.
@@ -278,9 +336,26 @@ pub struct UiState {
     pub typing: musical_typing::MusicalTyping,
     /// Window > Plugin Manager is open.
     pub show_plugin_manager: bool,
+    /// Window > Lantern: the MIDI ports and what goes through them.
+    pub lantern: lantern::Lantern,
+    /// Window > Tidegauge: the loudness of the mix.
+    pub tidegauge: tidegauge_ui::Tidegauge,
+    /// Window > Chartroom: find a command and run it.
+    pub chartroom: chartroom::Chartroom,
+    /// Window > Skimmer: cleans up the selected audio region.
+    pub skimmer: skimmer_ui::Skimmer,
+    pub shelf: shelf_ui::Shelf,
+    pub capstone: capstone_ui::Capstone,
     /// The track whose Drum Machine window is open, the selected pad, the pad being held by the
     /// mouse, and why the last sample could not be used.
     pub show_drum_machine: Option<usize>,
+    /// The track whose Deepwater window is open.
+    pub show_deepwater: Option<usize>,
+    /// Ripplegrid: the step grid over the selected track's Drum Machine.
+    pub ripple: ripplegrid::RippleState,
+
+    /// View > Show Colors: the colours window (Tinge).
+    pub show_colors: bool,
     pub drum_pad: usize,
     pub drum_held: Option<usize>,
     pub drum_error: Option<String>,
@@ -302,6 +377,12 @@ impl UiState {
             audio_rec: audio_rec::AudioRecorder::default(),
             capture_cmd: false,
             show_quick_help: false,
+
+            show_key_commands: false,
+
+            control_on: semaphore::wanted_at_start(),
+            crest: crest::CrestState::default(),
+
             show_toolbar: false,
             show_notes: false,
             browser: file_browser::BrowserView::default(),
@@ -339,6 +420,7 @@ impl UiState {
             score: score::ScoreView::default(),
             score_heard: None,
             flex: flex_edit::FlexState::default(),
+            aria: aria_track::AriaState::default(),
             groove: groove::GrooveState::default(),
             midi_cmd: None,
             export_xml_cmd: false,
@@ -358,6 +440,8 @@ impl UiState {
             audition: Vec::new(),
             file_cmd: None,
             ask_save: None,
+            inkwave: inkwave::InkwaveState::default(),
+            lookout: lookout_ui::LookoutView::default(),
             ask_revert: false,
             recent_pick: None,
             recent: recent_files::Recent::default(),
@@ -372,7 +456,20 @@ impl UiState {
             show_groups: false,
             typing: musical_typing::MusicalTyping::new(),
             show_plugin_manager: false,
+            lantern: lantern::Lantern::default(),
+            tidegauge: tidegauge_ui::Tidegauge::default(),
+            chartroom: chartroom::Chartroom::default(),
+
+            skimmer: skimmer_ui::Skimmer::default(),
+            shelf: shelf_ui::Shelf::default(),
+            capstone: capstone_ui::Capstone::default(),
             show_drum_machine: None,
+
+            show_deepwater: None,
+            ripple: ripplegrid::RippleState::default(),
+
+            show_colors: false,
+
             drum_pad: 0,
             drum_held: None,
             drum_error: None,
@@ -413,6 +510,10 @@ struct App {
     path: Option<std::path::PathBuf>,
     /// Content at the last open/save, to detect unsaved changes (see `file_commands`).
     saved: prowave_project::ProjectDoc,
+    /// The control interface for other programs (Semaphore).
+    semaphore: semaphore::Semaphore,
+    /// Recovery copies of unsaved changes, and the question asked when the window closes.
+    tidemark: tidemark::Tidemark,
     /// macOS: the menus in the system menu bar (elsewhere they are drawn in the window).
     native_menu: Option<native_menu::NativeMenu>,
     /// `--bench <file>`: measuring startup, memory and DSP load, then closing.
@@ -462,7 +563,7 @@ impl App {
             );
             return;
         }
-        let engine = match prowave_engine::Engine::start_on(prefs.device.as_deref(), prefs.buffer) {
+        let engine = match start_engine(&prefs) {
             Ok(engine) => engine,
             Err(e) => {
                 tracing::warn!("audio output change refused: {e}");
@@ -512,7 +613,7 @@ impl App {
         let (p, s) = (&mut self.project, &mut self.ui);
         match cmd {
             midi_file::MidiCmd::Import => {
-                let picked = rfd::FileDialog::new()
+                let picked = crate::rfd::FileDialog::new()
                     .add_filter(i18n::tr("MIDI File"), &["mid", "midi", "smf"])
                     .pick_file();
                 if let Some(path) = picked {
@@ -529,7 +630,7 @@ impl App {
                         tr.kind != model::TrackKind::Audio && *r < tr.regions.len()
                     })
                 });
-                let picked = rfd::FileDialog::new()
+                let picked = crate::rfd::FileDialog::new()
                     .add_filter(i18n::tr("MIDI File"), &["mid"])
                     .set_file_name(format!("{}.mid", p.name))
                     .save_file();
@@ -611,7 +712,7 @@ impl App {
 
     /// File > Export > Score as MusicXML…: asks where to write and exports every track's notes.
     fn export_score(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::rfd::FileDialog::new()
             .add_filter("MusicXML", &["musicxml", "xml"])
             .set_file_name(format!("{}.musicxml", self.project.name))
             .save_file()
@@ -628,22 +729,22 @@ impl App {
     fn run_import_cmd(&mut self, cmd: score_import::ImportCmd, ctx: &egui::Context) {
         use score_import::ImportCmd;
         let path = match cmd {
-            ImportCmd::LogicX => rfd::FileDialog::new()
+            ImportCmd::LogicX => crate::rfd::FileDialog::new()
                 .set_title(i18n::tr("LogicX Project (Preview)…"))
                 .pick_folder(),
-            ImportCmd::MusicXml => rfd::FileDialog::new()
+            ImportCmd::MusicXml => crate::rfd::FileDialog::new()
                 .set_title(i18n::tr("MusicXML Score…"))
                 .add_filter(i18n::tr("MusicXML"), &["musicxml", "xml", "mxl"])
                 .pick_file(),
-            ImportCmd::GuitarPro => rfd::FileDialog::new()
+            ImportCmd::GuitarPro => crate::rfd::FileDialog::new()
                 .set_title(i18n::tr("Guitar Pro…"))
                 .add_filter(i18n::tr("Guitar Pro"), &["gp"])
                 .pick_file(),
-            ImportCmd::Hydrogen => rfd::FileDialog::new()
+            ImportCmd::Hydrogen => crate::rfd::FileDialog::new()
                 .set_title(i18n::tr("Hydrogen Song…"))
                 .add_filter(i18n::tr("Hydrogen Song"), &["h2song"])
                 .pick_file(),
-            ImportCmd::Rex => rfd::FileDialog::new()
+            ImportCmd::Rex => crate::rfd::FileDialog::new()
                 .set_title(i18n::tr("REX Loop…"))
                 .add_filter(i18n::tr("REX Loop"), &["rx2", "rex"])
                 .pick_file(),
@@ -672,7 +773,7 @@ impl App {
 
     /// File > Import > Audio File…: the same import as dropping a file on the window.
     fn import_audio_file(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::rfd::FileDialog::new()
             .add_filter(
                 i18n::tr("Audio File…"),
                 &[
@@ -716,7 +817,7 @@ impl App {
         if end <= start || self.bounce.is_some() {
             return;
         }
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::rfd::FileDialog::new()
             .add_filter("WAV", &["wav", "WAV"])
             .add_filter("FLAC", &["flac", "FLAC"])
             .set_file_name(format!("{}.wav", self.project.name))
@@ -755,7 +856,7 @@ impl App {
     /// plug-ins and regions (see `logicx`); otherwise the audio files of a GarageBand bundle
     /// become tracks (see `garageband`; the arrangement inside the project is not read yet).
     fn import_band(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::rfd::FileDialog::new()
             .set_title(i18n::tr("Other Projects…"))
             .pick_folder()
         else {
@@ -810,7 +911,7 @@ impl App {
         if end <= 0.0 {
             return;
         }
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::rfd::FileDialog::new()
             .add_filter("WAV", &["wav", "WAV"])
             .set_file_name(format!("{name}.wav"))
             .save_file()
@@ -922,6 +1023,7 @@ impl App {
             controls: Vec::new(),
             folder: None,
             generated: None,
+            aria: None,
             audio: Some(audio),
             params: crate::model::RegionParams::default(),
         });
@@ -1032,6 +1134,7 @@ mod file_name_tests {
                 controls: Vec::new(),
                 folder: None,
                 generated: None,
+                aria: None,
                 audio: None,
                 params: RegionParams::default(),
             });
@@ -1260,12 +1363,22 @@ impl App {
             audio_rec::Outcome::Failed(message) => s.status = Some(message),
             audio_rec::Outcome::Nothing => {}
         }
-        if let (Some(feed), Some(sync)) = (s.audio_rec.take_feed(), self.sync.as_mut()) {
-            sync.engine
-                .send(prowave_engine::Command::SetInput(Some(feed)));
+        // On Slipstream the engine monitors the device's own input, so the recorder's feed (on
+        // another clock) is dropped instead of replacing it.
+        let recorder_feed = s.audio_rec.take_feed();
+        if let Some(sync) = self.sync.as_mut() {
+            let feed = match sync.engine.take_slipstream_feed() {
+                Some(feed) => Some(feed),
+                None if sync.engine.is_slipstream() => None,
+                None => recorder_feed,
+            };
+            if let Some(feed) = feed {
+                sync.engine
+                    .send(prowave_engine::Command::SetInput(Some(feed)));
+            }
         }
         if s.audio_rec.active() {
-            ctx.request_repaint();
+            redraw::next_frame(ctx);
         } else if s.audio_rec.listening() {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
@@ -1304,7 +1417,9 @@ impl App {
         if let Some(cmd) = self.ui.file_cmd.take() {
             self.run_file_cmd(cmd, ctx);
         }
+        self.handle_close_request(ctx);
         self.show_save_prompt(ctx);
+        self.show_recover_prompt(ctx);
         window_chrome::resize_edges(ctx);
     }
 }
@@ -1319,6 +1434,7 @@ impl eframe::App for App {
         tracks_area::poll_normalize(&ctx, &mut self.project, &mut self.ui);
         smart_tempo::poll(&ctx, &mut self.project, &mut self.ui);
         flex_edit::poll(&ctx, &mut self.project, &mut self.ui);
+        aria_track::poll(&ctx, &mut self.project, &mut self.ui);
         groove::poll(&ctx, &mut self.project, &mut self.ui);
         if let Some(probe) = self.bench.as_mut() {
             if probe.frame(&ctx) {
@@ -1365,6 +1481,8 @@ impl eframe::App for App {
             self.ui.file_cmd = Some(cmd);
         }
         menus::handle_keys(&ctx, &mut self.project, &mut self.ui);
+        helm::handle(&ctx, &mut self.project, &mut self.ui);
+        helm::show(&ctx, &mut self.ui);
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -1409,7 +1527,7 @@ impl eframe::App for App {
             self.project.position_beats = map.advance(self.project.position_beats, dt);
         }
         if self.project.playing {
-            ctx.request_repaint();
+            redraw::next_frame(&ctx);
         }
         let master_peaks = self.sync.as_mut().map(|s| s.master_peaks());
         let mut meters = match self.sync.as_mut() {
@@ -1417,6 +1535,7 @@ impl eframe::App for App {
                 tracks: sync.track_meters(self.project.tracks.len()),
                 reduction: sync.gain_reduction(self.project.tracks.len()),
                 fx_input: sync.fx_inputs(self.project.tracks.len()),
+                pitch: sync.pitches(self.project.tracks.len()),
                 master_reduction: sync.master_fx_meters().0,
                 master_fx_input: sync.master_fx_meters().1,
                 master: sync.master_peaks(),
@@ -1428,6 +1547,7 @@ impl eframe::App for App {
             .show_levels(&self.project, &mut meters.tracks);
         let p = &mut self.project;
         let s = &mut self.ui;
+        self.semaphore.tick(&ctx, p, s, &meters);
 
         top_bar(ui, p, s);
         egui::Panel::top("control")
@@ -1493,6 +1613,13 @@ impl eframe::App for App {
             .show(ui, |ui| tracks_area::show(ui, p, s, &meters));
         fx_ui::show(&ctx, p, s, &meters);
         plugin_manager::show(&ctx, p, s);
+        lantern::show(&ctx, p, &mut s.lantern, self.midi_out.as_ref());
+        tidegauge_ui::show(&ctx, &mut s.tidegauge, self.sync.as_mut());
+        chartroom::show(&ctx, p, s);
+        shelf_ui::show(&ctx, p, s);
+        skimmer_ui::show(&ctx, p, s);
+        capstone_ui::frame(&mut s.capstone, p, &ctx);
+        aria_track::show(&ctx, p, s);
         hosted_plugins::idle();
         automation::show(&ctx, p, s);
         undo_history::show(&ctx, p, s, &mut self.history);
@@ -1509,6 +1636,7 @@ impl eframe::App for App {
         }
         let unsaved = || file_commands::content(&self.project) != self.saved;
         if self.updater.show(&ctx, &unsaved) == updater::Action::Quit {
+            self.tidemark.quit_confirmed = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
@@ -1612,9 +1740,35 @@ impl eframe::App for App {
             .tracks
             .get(self.project.selected_track)
             .map(|t| t.name.clone());
+        let drum_kit = self
+            .project
+            .tracks
+            .get(self.project.selected_track)
+            .is_some_and(|t| {
+                t.drums.is_some() || t.soundfont.as_ref().is_some_and(|sf| sf.bank == 128)
+            });
+        self.ui.typing.follow_track(
+            typed.as_ref().map(|_| self.project.selected_track),
+            drum_kit,
+        );
         musical_typing::show(&ctx, &mut self.ui.typing, typed.as_deref());
         drum_machine_ui::show(&ctx, &mut self.project, &mut self.ui);
+
+        inkwave::show(&ctx, &mut self.project, &mut self.ui);
+        lookout_ui::show(&ctx, &mut self.ui);
+
+        deepwater_ui::show(&ctx, &mut self.project, &mut self.ui);
+        ripplegrid::show(&ctx, &mut self.project, &mut self.ui);
+
+        tinge::show(&ctx, &mut self.project, &mut self.ui);
+
+        deepwater_ui::show(&ctx, &mut self.project, &mut self.ui);
+        crest::show(&ctx, &mut self.project, &mut self.ui);
+
+        self.handle_close_request(&ctx);
+        self.tidemark_tick(&ctx);
         self.show_save_prompt(&ctx);
+        self.show_recover_prompt(&ctx);
         self.show_revert_prompt(&ctx);
         self.track_history(&ctx);
         window_chrome::resize_edges(&ctx);
@@ -1640,12 +1794,27 @@ fn top_bar(ui: &mut egui::Ui, p: &mut Project, s: &mut UiState) {
     }
 }
 
+/// Starts the engine as the choice says: on Slipstream when asked for (macOS, Windows and Linux,
+/// default output), falling back to the usual way if that cannot start.
+fn start_engine(
+    prefs: &audio_prefs::AudioPrefs,
+) -> Result<prowave_engine::Engine, prowave_engine::EngineError> {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if prefs.slipstream && prefs.device.is_none() {
+        match prowave_engine::Engine::start_slipstream(prefs.buffer) {
+            Ok(engine) => return Ok(engine),
+            Err(e) => tracing::warn!("Slipstream could not start ({e}); using the usual output"),
+        }
+    }
+    prowave_engine::Engine::start_on(prefs.device.as_deref(), prefs.buffer)
+}
+
 /// Opens the output the saved choice asks for. A saved device that is gone, or will not start,
 /// gives the system's default output instead; the flag tells the caller that happened.
 fn open_output(
     prefs: &audio_prefs::AudioPrefs,
 ) -> Result<(prowave_engine::Engine, bool), prowave_engine::EngineError> {
-    match prowave_engine::Engine::start_on(prefs.device.as_deref(), prefs.buffer) {
+    match start_engine(prefs) {
         Ok(engine) => Ok((engine, false)),
         Err(e) if prefs.device.is_some() => {
             tracing::warn!("saved audio output failed ({e}); using the system default");
@@ -1757,7 +1926,7 @@ fn shot_flex_scene(app: &mut App, ctx: &egui::Context, kind: &str) {
 /// `mixeq` the Channel EQ's, `mixspace` the Space Designer's and `mixauto` the Automation editor;
 /// `mixplugin` puts a hosted plug-in on a strip and opens its window, `mixplugins` opens the
 /// Plugin Manager.
-fn shot_mixer_scene(app: &mut App, kind: &str) {
+fn shot_mixer_scene(app: &mut App, ctx: &egui::Context, kind: &str) {
     use model::{AutoMode, AutoTarget, Insert, SendSlot, TrackKind};
     use prowave_engine::FxKind;
     let p = &mut app.project;
@@ -1809,6 +1978,25 @@ fn shot_mixer_scene(app: &mut App, kind: &str) {
     let mut comp = Insert::new(FxKind::Compressor);
     comp.params[0] = -34.0;
     comp.params[1] = 6.0;
+    if kind == "vortex" {
+        // The Vortex Pulse pedal, with a good deal of Sustain.
+        comp = Insert::new(FxKind::VortexPulse);
+        comp.params[prowave_engine::vortex_pulse::idx::SUSTAIN] = 7.0;
+        comp.params[prowave_engine::vortex_pulse::idx::LEVEL] = 7.0;
+    }
+    if kind == "plumbline" {
+        // Plumbline in A minor, retuning in 35 ms.
+        comp = Insert::new(FxKind::Plumbline);
+        comp.params[0] = 10.0;
+        comp.params[1] = 2.0;
+        comp.params[3] = 35.0;
+    }
+    if kind == "hornet" {
+        // The Hornet Compressor's faceplate, with the Input up and a fast attack.
+        comp = Insert::new(FxKind::FetComp);
+        comp.params[prowave_engine::hornet::idx::INPUT] = 14.0;
+        comp.params[prowave_engine::hornet::idx::ATTACK] = 6.0;
+    }
     p.tracks[grand].inserts = vec![eq2, comp];
     let mut multi = Insert::new(FxKind::MultiEq);
     multi.params[..16].copy_from_slice(&[
@@ -1866,10 +2054,60 @@ fn shot_mixer_scene(app: &mut App, kind: &str) {
     app.ui.show_mixer = true;
     app.ui.bottom = Bottom::Mixer;
     match kind {
-        "fx" => app.ui.mixer.fx_window = Some((grand_t, 1)),
+        "fx" | "hornet" | "vortex" | "plumbline" => {
+            app.ui.mixer.fx_window = Some((grand_t, 1));
+            if kind == "plumbline" {
+                #[allow(deprecated)]
+                let id = egui::Id::new(("plumbline_window", grand_t, 1usize));
+                plumbline_ui::seed_history(ctx, id);
+            }
+        }
+        "lantern" => {
+            app.ui.lantern.open = true;
+            lantern::demo();
+        }
+
+        "tidegauge" => app.ui.tidegauge.open = true,
+        "tidegaugek" => {
+            app.ui.tidegauge.open = true;
+            app.ui.tidegauge.k_scale = Some(14);
+        }
+        // The Chartroom with "mix" typed.
+        "chartroom" => {
+            chartroom::toggle(&mut app.ui.chartroom);
+            app.ui.chartroom.type_for_picture("mix");
+        }
+
+        "skimmer" => app.ui.skimmer.open = true,
+
+        "tideswing" | "riptide" | "breakwater" | "whitecap" => {
+            let kind = match kind {
+                "riptide" => FxKind::FreqShift,
+                "breakwater" => FxKind::SoftClip,
+                "whitecap" => FxKind::Transient,
+                _ => FxKind::AutoPan,
+            };
+            let mut insert = Insert::new(kind);
+            if kind == FxKind::FreqShift {
+                insert.params[prowave_engine::riptide::idx::SHIFT] = 140.0;
+                insert.params[prowave_engine::riptide::idx::FEEDBACK] = 35.0;
+            }
+            app.project.tracks[grand_t].inserts[1] = insert;
+            app.ui.mixer.fx_window = Some((grand_t, 1));
+        }
         "eq" => app.ui.mixer.fx_window = Some((piano_t, 1)),
         "multi" => app.ui.mixer.fx_window = Some((pad, 1)),
+        "chorus" => app.ui.mixer.fx_window = Some((pad, 0)),
         "limiter" => app.ui.mixer.fx_window = Some((vocal, 1)),
+        "delay" => {
+            let echo = app
+                .project
+                .tracks
+                .iter()
+                .position(|t| t.name == "Echo")
+                .unwrap_or(0);
+            app.ui.mixer.fx_window = Some((echo, 0));
+        }
         "master" => {
             // The Mastering Glue preset on the Stereo Out strip.
             let mut glue = Insert::new(FxKind::Reverb);
@@ -1997,7 +2235,10 @@ pub fn run_desktop() -> eframe::Result {
     ));
     init_logging();
     i18n::init();
-    project_io::remove_stale_media(std::time::Duration::from_secs(7 * 24 * 3600));
+    project_io::remove_stale_media(
+        std::time::Duration::from_secs(7 * 24 * 3600),
+        &tidemark::protected_media_dirs(&tidemark::root()),
+    );
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1600.0, 980.0])
         // Smaller than this the panels have no room left, even scaled down.
@@ -2050,6 +2291,9 @@ pub fn run_desktop() -> eframe::Result {
         "Pro Wave",
         opts,
         Box::new(|cc| {
+            redraw::set_software(cc.wgpu_render_state.as_ref().is_some_and(|rs| {
+                rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu
+            }));
             theme::apply(&cc.egui_ctx);
             // Cmd/Ctrl + = / - / 0 resize the interface through `ui_scale` instead, which
             // also keeps the fit for small windows.
@@ -2092,6 +2336,12 @@ pub fn run_desktop() -> eframe::Result {
             };
             let mut app = App {
                 saved: file_commands::content(&project),
+                semaphore: semaphore::Semaphore::default(),
+                tidemark: if measuring {
+                    tidemark::Tidemark::off()
+                } else {
+                    tidemark::Tidemark::start()
+                },
                 history: undo::History::new(&project),
                 project,
                 ui: UiState {
@@ -2243,11 +2493,14 @@ pub fn run_desktop() -> eframe::Result {
                         },
                     ];
                 }
+                if scene == "shelf" {
+                    shelf_ui::demo(&mut app.ui.shelf);
+                }
                 if let Some(kind) = scene.strip_prefix("flex") {
                     shot_flex_scene(&mut app, &cc.egui_ctx, kind);
                 }
                 if let Some(kind) = scene.strip_prefix("mix") {
-                    shot_mixer_scene(&mut app, kind);
+                    shot_mixer_scene(&mut app, &cc.egui_ctx, kind);
                 }
                 if scene == "pattern" || scene == "drummer" {
                     let pr = &mut app.project;
@@ -2411,6 +2664,8 @@ pub fn run_android(app: android_activity::AndroidApp) -> eframe::Result {
             };
             let mut app = App {
                 saved: file_commands::content(&project),
+                semaphore: semaphore::Semaphore::default(),
+                tidemark: tidemark::Tidemark::off(),
                 history: undo::History::new(&project),
                 project,
                 ui: UiState::new(),

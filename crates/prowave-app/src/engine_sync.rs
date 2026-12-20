@@ -61,6 +61,10 @@ pub struct EngineSync {
     samplers: Vec<Option<SamplerUse>>,
     /// Samplers being loaded off the UI thread, by track.
     sampler_jobs: std::collections::HashMap<usize, SamplerJob>,
+    /// The Deepwater each track was last given, by track (`None`: none).
+    deepwaters: Vec<Option<crate::model::DeepwaterUse>>,
+    /// Deepwaters being built off the UI thread, by track.
+    deepwater_jobs: std::collections::HashMap<usize, DeepwaterJob>,
     /// The Electric Piano dials each track was last given (`None`: no Electric Piano), by track.
     pianos: Vec<Option<[f32; prowave_engine::epiano::PARAMS]>>,
     /// Which tracks the engine was told are external, by track.
@@ -112,6 +116,12 @@ const MASTER_KEY: usize = usize::MAX;
 struct DrumJob {
     kit: DrumsUse,
     rx: Option<std::sync::mpsc::Receiver<prowave_engine::drum_machine::DrumMachine>>,
+}
+
+/// A Deepwater being built on a background thread (it reads its one-shot, if it has one).
+struct DeepwaterJob {
+    want: crate::model::DeepwaterUse,
+    rx: Option<std::sync::mpsc::Receiver<prowave_engine::deepwater::Deepwater>>,
 }
 
 /// A Sampler being loaded on a background thread.
@@ -377,6 +387,10 @@ fn mixes(p: &Project) -> Vec<Mix> {
 /// (quantize, transpose, velocity) and Track Inspector (transpose, velocity, key and
 /// velocity limits) applied non-destructively, as Logic does on playback.
 pub(crate) fn region_notes(t: &Track, r: &Region, origin: f64, track: u16) -> Vec<NoteEvent> {
+    // An Aria track's notes are sung (its regions' sound plays); they are not played.
+    if t.kind == TrackKind::Aria {
+        return Vec::new();
+    }
     let (rp, tp) = (r.params, t.params);
     r.notes
         .iter()
@@ -406,13 +420,38 @@ fn playing_regions(p: &Project) -> impl Iterator<Item = (u16, &Track, &Region, f
     p.tracks
         .iter()
         .enumerate()
-        .filter_map(|(ti, t)| Some((track_index(ti)?, t)))
-        .flat_map(move |(track, t)| {
+        .filter_map(|(ti, t)| Some((ti, track_index(ti)?, t)))
+        .flat_map(move |(ti, track, t)| {
             t.regions
                 .iter()
-                .filter(|r| !r.params.mute)
-                .map(move |r| (track, t, r, p.region_start_beats(r)))
+                .enumerate()
+                .filter(move |(ri, r)| crate::spotlight::heard(p, ti, *ri, r))
+                .map(move |(_, r)| (track, t, r, p.region_start_beats(r)))
         })
+}
+
+/// The audio of the repeats of looped regions (Eddy): each repeat's engine track, track,
+/// region, start beat and the part of the file it plays (a last repeat that the loop cuts short
+/// plays less of it).
+fn audio_repeats(p: &Project) -> Vec<(u16, &Track, &Region, f64, prowave_engine::FileSpan)> {
+    let map = p.tempo_map();
+    let mut out = Vec::new();
+    for (track, t, r, _) in playing_regions(p) {
+        let Some(a) = r.audio.as_ref() else {
+            continue;
+        };
+        let full = p.region_len_beats(r);
+        for (origin, play) in p.loop_repeats(r) {
+            let mut span = a.span();
+            if play < full - 1e-6 {
+                let secs = map.seconds_at(origin + play) - map.seconds_at(origin);
+                let frames = (secs.max(0.0) * f64::from(a.file.sample_rate)).round() as u64;
+                span.len = Some(span.len.map_or(frames, |l| l.min(frames)));
+            }
+            out.push((track, t, r, origin, span));
+        }
+    }
+    out
 }
 
 /// The controller changes external instruments get: those recorded in the regions of External
@@ -421,12 +460,17 @@ fn song_controls(p: &Project) -> Vec<ControlEvent> {
     p.tracks
         .iter()
         .enumerate()
-        .filter_map(|(ti, t)| Some((track_index(ti)?, t)))
-        .filter(|(_, t)| t.kind == TrackKind::ExternalMidi)
-        .flat_map(|(track, t)| {
+        .filter_map(|(ti, t)| Some((ti, track_index(ti)?, t)))
+        .filter(|(_, _, t)| t.kind == TrackKind::ExternalMidi)
+        .flat_map(|(ti, track, t)| {
             let mut out = Vec::new();
             let (mut from, mut to) = (f64::MAX, 0.0f64);
-            for r in t.regions.iter().filter(|r| !r.params.mute) {
+            for (_, r) in t
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|(ri, r)| crate::spotlight::heard(p, ti, *ri, r))
+            {
                 let origin = p.region_start_beats(r);
                 from = from.min(origin);
                 to = to.max(p.region_end_beats(r));
@@ -469,13 +513,25 @@ fn song_notes(p: &Project) -> Vec<NoteEvent> {
     p.tracks
         .iter()
         .enumerate()
-        .filter_map(|(ti, t)| Some((track_index(ti)?, t)))
-        .flat_map(|(track, t)| {
+        .filter_map(|(ti, t)| Some((ti, track_index(ti)?, t)))
+        .flat_map(|(ti, track, t)| {
             let mut notes: Vec<NoteEvent> = t
                 .regions
                 .iter()
-                .filter(|r| !r.params.mute)
-                .flat_map(|r| region_notes(t, r, p.region_start_beats(r), track))
+                .enumerate()
+                .filter(|(ri, r)| crate::spotlight::heard(p, ti, *ri, r))
+                .flat_map(|(_, r)| {
+                    let mut notes = region_notes(t, r, p.region_start_beats(r), track);
+                    // The repeats of a looped region; the last one stops where the loop ends.
+                    for (origin, play) in p.loop_repeats(r) {
+                        notes.extend(
+                            region_notes(t, r, origin, track)
+                                .into_iter()
+                                .filter(|n| n.start_beat < origin + play - 1e-9),
+                        );
+                    }
+                    notes
+                })
                 .collect();
             if let Some(g) = groove
                 .as_ref()
@@ -531,15 +587,33 @@ fn audio_layout(p: &Project) -> AudioLayout {
                     a.len_frames,
                 ))
             })
+            .chain(
+                audio_repeats(p)
+                    .into_iter()
+                    .filter_map(|(track, t, r, origin, span)| {
+                        let a = r.audio.as_ref()?;
+                        let edit = format!("{:?}", clip_edit(p, t, r));
+                        Some((
+                            a.file.path.clone(),
+                            track,
+                            origin.to_bits(),
+                            edit,
+                            span.start,
+                            span.len,
+                        ))
+                    }),
+            )
             .collect(),
     }
 }
 
 fn build_song(engine: &Engine, p: &Project) -> Song {
     // Every clip reads ahead as much as the whole song's prefetch memory allows.
+    let repeats = audio_repeats(p);
     let streamed = playing_regions(p)
         .filter(|(_, _, r, _)| r.audio.is_some())
-        .count();
+        .count()
+        + repeats.len();
     let clips = playing_regions(p)
         .filter_map(|(track, t, r, origin)| {
             let a = r.audio.as_ref()?;
@@ -552,6 +626,17 @@ fn build_song(engine: &Engine, p: &Project) -> Song {
                 a.span(),
             ))
         })
+        .chain(repeats.iter().filter_map(|(track, t, r, origin, span)| {
+            let a = r.audio.as_ref()?;
+            Some(engine.stream_span_in(
+                &a.file,
+                *track,
+                *origin,
+                clip_edit(p, t, r),
+                streamed,
+                *span,
+            ))
+        }))
         .collect();
     let notes = song_notes(p);
     let tracks = track_mixes(p);
@@ -633,6 +718,8 @@ impl EngineSync {
             soundfonts: Vec::new(),
             drum_kits: Vec::new(),
             drum_jobs: std::collections::HashMap::new(),
+            deepwaters: Vec::new(),
+            deepwater_jobs: std::collections::HashMap::new(),
             samplers: Vec::new(),
             sampler_jobs: std::collections::HashMap::new(),
             pianos: Vec::new(),
@@ -666,9 +753,9 @@ impl EngineSync {
     pub fn sync(&mut self, p: &mut Project) {
         let counted = !self.playing && p.playing && p.recording && p.count_in;
         let seek_done = self.push(p);
-        if counted && self.playing {
+        if counted {
             p.counting_in = true;
-        } else if p.counting_in && (!p.playing || self.engine.state().playing) {
+        } else if p.counting_in && self.engine.state().playing {
             p.counting_in = false;
         }
         // Engine owns time while playing, unless a seek is still waiting to be accepted
@@ -813,6 +900,7 @@ impl EngineSync {
                 if !self.sync_drums(i, drums) {
                     break;
                 }
+                self.forget_deepwater(i);
                 if let Some(slot) = self.pianos.get_mut(i) {
                     *slot = None;
                 }
@@ -820,10 +908,20 @@ impl EngineSync {
             }
             // A Sampler wins over an Electric Piano and a SoundFont: it is loaded in the
             // background and handed over when ready; its dials move while it plays.
+            if let Some(deep) = t.deepwater.as_ref().filter(|_| !external) {
+                if !self.sync_deepwater(i, deep) {
+                    break;
+                }
+                if let Some(slot) = self.pianos.get_mut(i) {
+                    *slot = None;
+                }
+                continue;
+            }
             if let Some(sampler) = t.sampler.as_ref().filter(|_| !external) {
                 if !self.sync_sampler(i, sampler) {
                     break;
                 }
+                self.forget_deepwater(i);
                 if let Some(slot) = self.pianos.get_mut(i) {
                     *slot = None;
                 }
@@ -837,7 +935,10 @@ impl EngineSync {
                 .get_mut(i)
                 .is_some_and(|d| d.take().is_some());
             self.drum_jobs.remove(&i);
-            let force = self.samplers.get_mut(i).is_some_and(|s| s.take().is_some()) || drums_were;
+            let deep_were = self.forget_deepwater(i);
+            let force = self.samplers.get_mut(i).is_some_and(|s| s.take().is_some())
+                || drums_were
+                || deep_were;
             self.sampler_jobs.remove(&i);
             let want = if external { None } else { t.soundfont.as_ref() };
             let want_piano = if external {
@@ -1184,6 +1285,101 @@ impl EngineSync {
         true
     }
 
+    /// Drops what is remembered of track `i`'s Deepwater (it was taken away, or another
+    /// instrument took its place). Returns whether the engine had one.
+    fn forget_deepwater(&mut self, i: usize) -> bool {
+        self.deepwater_jobs.remove(&i);
+        self.deepwaters
+            .get_mut(i)
+            .is_some_and(|d| d.take().is_some())
+    }
+
+    /// Keeps track `i`'s Deepwater in step with `want`: moves its dials when only they changed,
+    /// else builds it in the background and swaps it in when it is ready. Returns false when
+    /// the engine's queue was full.
+    fn sync_deepwater(&mut self, i: usize, want: &crate::model::DeepwaterUse) -> bool {
+        if self.deepwaters.len() <= i {
+            self.deepwaters.resize(i + 1, None);
+        }
+        if let Some(sent) = self.deepwaters[i].clone() {
+            if sent.sample == want.sample {
+                self.deepwater_jobs.remove(&i);
+                for (k, (a, b)) in sent.params.iter().zip(&want.params).enumerate() {
+                    if a == b {
+                        continue;
+                    }
+                    let cmd = Command::SetDeepwaterParam {
+                        track: i as u16,
+                        index: k as u16,
+                        value: *b,
+                    };
+                    if !self.send(cmd) {
+                        return false;
+                    }
+                    if let Some(s) = self.deepwaters[i].as_mut() {
+                        s.params[k] = *b;
+                    }
+                }
+                return true;
+            }
+        }
+        if !self.deepwater_jobs.get(&i).is_some_and(|j| j.want == *want) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spec = prowave_engine::deepwater::DeepwaterSpec {
+                sample: want.sample.clone().unwrap_or_default(),
+                root_hz: 0.0,
+                params: prowave_engine::deepwater::params_from(&want.params),
+            };
+            let rate = self.engine.sample_rate();
+            let spawned = std::thread::Builder::new()
+                .name("deepwater-build".into())
+                .spawn(move || {
+                    let (voice, problems) = prowave_engine::deepwater::Deepwater::new(&spec, rate);
+                    for p in problems {
+                        tracing::warn!("Deepwater: {p}");
+                    }
+                    let _ = tx.send(voice);
+                });
+            self.deepwater_jobs.insert(
+                i,
+                DeepwaterJob {
+                    want: want.clone(),
+                    rx: spawned.is_ok().then_some(rx),
+                },
+            );
+        }
+        let Some(job) = self.deepwater_jobs.get_mut(&i) else {
+            return true;
+        };
+        let voice = match job.rx.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            Some(Ok(voice)) => Some(voice),
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                self.retry = true;
+                None
+            }
+            _ => None,
+        };
+        if let Some(voice) = voice {
+            let made = job.want.clone();
+            let cmd = Command::SetTrackSoundFont {
+                track: i as u16,
+                player: Some(Box::new(SfPlayer::deepwater(voice))),
+            };
+            // A rejected command drops the built voice with it; the next frame builds it again.
+            if !self.send(cmd) {
+                self.deepwater_jobs.remove(&i);
+                return false;
+            }
+            self.deepwaters[i] = Some(made);
+            if self.soundfonts.len() <= i {
+                self.soundfonts.resize(i + 1, None);
+            }
+            self.soundfonts[i] = None;
+            self.deepwater_jobs.remove(&i);
+        }
+        true
+    }
+
     /// Keeps track `i`'s Sampler in step with `want`: moves its dials when only they changed,
     /// else loads the new instrument in the background and swaps it in when it is ready (the
     /// old instrument plays until then; one that cannot be loaded is logged and the old one
@@ -1435,6 +1631,12 @@ impl EngineSync {
         (0..n).map(|i| state.fx_input(i)).collect()
     }
 
+    /// What each of the first `n` tracks' pitch correctors last heard, made and aimed at.
+    pub fn pitches(&mut self, n: usize) -> Vec<[f32; 3]> {
+        let state = self.engine.state();
+        (0..n).map(|i| state.pitch(i)).collect()
+    }
+
     /// Gain reduction in dB and Space Designer input level (linear) of the master bus's effects.
     pub fn master_fx_meters(&mut self) -> (f32, f32) {
         let state = self.engine.state();
@@ -1486,6 +1688,7 @@ mod tests {
                 controls: Vec::new(),
                 folder: None,
                 generated: None,
+                aria: None,
                 audio: None,
                 params: RegionParams::default(),
             }],
@@ -1503,6 +1706,7 @@ mod tests {
             soundfont: None,
             sampler: None,
             epiano: None,
+            deepwater: None,
             drums: None,
             summing_stack: false,
             midi_channel: 1,
@@ -1723,6 +1927,7 @@ mod tests {
                 audio: None,
                 params: RegionParams::default(),
                 generated: None,
+                aria: None,
             });
         }
         let c = song_controls(&p);
@@ -1786,7 +1991,7 @@ mod tests {
 
     #[test]
     fn editing_the_signature_repositions_the_notes_sent_to_the_engine() {
-        let mut p = Project::demo();
+        let mut p = Project::midi_fixture();
         p.tracks.truncate(1);
         p.tracks[0].regions.truncate(1);
         p.tracks[0].regions[0].params.mute = false;
@@ -1822,7 +2027,7 @@ mod tests {
 
     #[test]
     fn tracks_past_the_engine_limit_are_left_out_not_aliased() {
-        let mut p = Project::demo();
+        let mut p = Project::midi_fixture();
         p.tracks.truncate(1);
         p.tracks[0].regions.truncate(1);
         p.tracks[0].regions[0].params.mute = false;
@@ -1850,7 +2055,7 @@ mod tests {
         let wav = dir.path().join("loop.wav");
         crate::project_io::tests::write_wav(&wav);
         let ctx = egui::Context::default();
-        let mut p = Project::demo();
+        let mut p = Project::midi_fixture();
         crate::import::import_audio(&mut p, &wav, &ctx).unwrap();
         let before = audio_layout(&p);
         assert_eq!(before.clips.len(), 1);
@@ -1875,7 +2080,7 @@ mod tests {
             |r: &mut RegionParams| r.fade_out = 1.0,
             |r: &mut RegionParams| r.reverse = true,
         ] {
-            let mut q = Project::demo();
+            let mut q = Project::midi_fixture();
             q.tracks = p.tracks.clone();
             let before = audio_layout(&q);
             edit(&mut q.tracks[audio].regions[0].params);

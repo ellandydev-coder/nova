@@ -43,6 +43,8 @@ pub enum TrackKindDoc {
     Vca,
     /// External MIDI: plays its notes on a MIDI port and channel instead of in the app.
     ExternalMidi,
+    /// Aria: a sung line (notes and words, sung by the voice engine).
+    Aria,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
@@ -118,12 +120,36 @@ pub struct RegionDoc {
     /// Crossfade with the audio region it overlaps (Drag: X-Fade): this region fades in over
     /// the overlap while the earlier one fades out.
     pub crossfade: bool,
+
+    /// The region's own colour, red green blue (absent: its track's colour).
+    pub color: Option<[u8; 3]>,
+
+    /// Eddy: how many quarter notes the region repeats for after its end (0: no loop).
+    pub loop_beats: f32,
+
     /// A Pattern region: the steps that make its `notes`.
     pub pattern: Option<PatternDoc>,
     /// A Drummer region: the settings that make its `notes`.
     pub drummer: Option<DrummerDoc>,
     /// Flex Time and Flex Pitch edits of an audio region (`audio` is then the recording).
     pub flex: Option<FlexDoc>,
+    /// A region of an Aria track: the words and the voice that sing its notes.
+    pub aria: Option<AriaDoc>,
+}
+
+/// The words and the voice of a region of an Aria track (the sound is made again from them
+/// when the project opens).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct AriaDoc {
+    pub lyrics: String,
+    pub female: f32,
+    pub child: f32,
+    pub vibrato_depth: f32,
+    pub vibrato_rate: f32,
+    pub breathiness: f32,
+    pub brightness: f32,
+    pub ring: f32,
 }
 
 /// The Flex edit of an audio region.
@@ -136,6 +162,9 @@ pub struct FlexDoc {
     pub markers: Vec<[f64; 2]>,
     /// Flex Pitch: [start, end] (seconds from the region's start) and semitones.
     pub pitch: Vec<FlexPitchDoc>,
+    /// Flex Pitch keeps the formants of a voice in place (older files: off, the formants
+    /// move with the pitch).
+    pub keep_formants: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -288,6 +317,8 @@ pub struct TrackDoc {
     pub epiano: Option<Vec<f32>>,
     /// The Drum Machine the track plays (none: not a Drum Machine).
     pub drums: Option<DrumsDoc>,
+    /// The Deepwater sub bass the track plays (none: not Deepwater).
+    pub deepwater: Option<DeepwaterDoc>,
     /// The icon the user picked (`IconKind::name`); absent or unknown names give the automatic one.
     pub icon: Option<String>,
     /// Audio tracks: the first input channel they record (0 is Input 1), and whether they
@@ -359,6 +390,15 @@ pub struct SamplerDoc {
     pub root_key: u8,
     pub looped: bool,
     /// The dials (Level, Attack, Release).
+    pub params: Vec<f32>,
+}
+
+/// A track's Deepwater in a project file: the one-shot it plays (empty: the synthesized voice)
+/// and its dials in the order of `prowave_engine::deepwater::DEEPWATER_PARAMS`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct DeepwaterDoc {
+    pub sample: String,
     pub params: Vec<f32>,
 }
 
@@ -501,6 +541,7 @@ impl Default for TrackDoc {
             sampler: None,
             epiano: None,
             drums: None,
+            deepwater: None,
             icon: None,
             input: 0,
             input_stereo: false,

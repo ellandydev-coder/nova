@@ -969,6 +969,14 @@ mod tests {
     #[test]
     fn demo_tracks_get_the_expected_icons() {
         let p = Project::demo();
+        let kinds: Vec<_> = p.tracks.iter().map(icon_kind).collect();
+        use IconKind::*;
+        assert_eq!(kinds, [DrumKit, Bass, Guitar, Synth, Mic, Waveform]);
+    }
+
+    #[test]
+    fn midi_tracks_get_the_expected_icons() {
+        let p = Project::midi_fixture();
         let kinds: Vec<IconKind> = p.tracks.iter().map(icon_kind).collect();
         assert_eq!(
             kinds,
@@ -998,7 +1006,7 @@ mod tests {
 
     #[test]
     fn instrument_tracks_without_a_patch_show_the_note_tile() {
-        let mut p = Project::demo();
+        let mut p = Project::midi_fixture();
         // No Library patch loaded: the generic tile, even with an instrument-like name.
         assert_eq!(track_icon(&p.tracks[0]), IconKind::Note);
         assert_eq!(track_icon(&p.tracks[1]), IconKind::Note);

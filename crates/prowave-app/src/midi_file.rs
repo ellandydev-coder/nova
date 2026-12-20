@@ -697,6 +697,7 @@ pub fn import(p: &mut Project, file: &MidiFile) -> usize {
             audio: None,
             params: RegionParams::default(),
             generated: None,
+            aria: None,
         });
         made += 1;
     }
@@ -997,7 +998,7 @@ mod tests {
 
     #[test]
     fn exporting_writes_the_tempo_map_and_the_notes_that_play() {
-        let mut p = Project::demo();
+        let mut p = Project::midi_fixture();
         p.tempo = 100.0;
         p.add_tempo_change(16.0, 140.0);
         p.set_tempo_ramp(1, false);
@@ -1016,7 +1017,7 @@ mod tests {
         );
         assert!(!back.tracks.is_empty());
         // Transposed as played.
-        let plain = Project::demo();
+        let plain = Project::midi_fixture();
         let low = plain.tracks[0].regions[0].notes[0].pitch;
         let first = &back.tracks[0];
         assert!(first.notes.iter().any(|n| n.pitch == low + 12));
@@ -1445,6 +1446,7 @@ mod tests {
             audio: None,
             params: RegionParams::default(),
             generated: None,
+            aria: None,
         });
         let out = write(&export(&q, None));
         let again = parse(&out).expect("the exported file reads");

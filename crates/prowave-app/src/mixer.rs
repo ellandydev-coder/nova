@@ -12,6 +12,7 @@
 //! [`channel_strip`] is also used by the Inspector's two strips.
 use crate::i18n::{tr, trf};
 use crate::model::{AutoMode, AutoTarget, Insert, Project, SendSlot, TrackKind, MAX_SENDS};
+use crate::plugin_ui_prefs::PluginUiMode;
 use crate::widgets::{
     popup_button, stroke, todo_item, TEXT, TEXT_DIM,
 };
@@ -100,9 +101,10 @@ pub struct MixerView {
     pub picker_search: String,
     /// The text in a hosted plug-in window's parameter search field (see `fx_ui`).
     pub plugin_search: String,
-    /// A hosted plug-in is shown as its Controls (the sliders) and not in its own window:
-    /// Logic's View > Controls instead of View > Editor.
-    pub plugin_controls: bool,
+    /// The saved view for hosted plug-ins: sliders (the portable default) or their own editor.
+    pub(crate) preferred_plugin_ui: PluginUiMode,
+    /// A one-off view chosen from an insert's menu, overriding the saved preference until Open.
+    pub(crate) plugin_view_override: Option<PluginUiMode>,
     /// The hosted plug-in whose own window was asked for (see `fx_ui`).
     pub plugin_editor: Option<crate::fx_ui::EditorWindow>,
 }
@@ -116,8 +118,18 @@ pub struct CopiedStrip {
     pan: f32,
 }
 
-impl Default for MixerView {
-    fn default() -> Self {
+impl MixerView {
+    /// A mixer whose hosted plug-ins open in `mode`, with no one-off view chosen yet.
+    pub(crate) fn with_plugin_ui(mode: PluginUiMode) -> Self {
+        Self {
+            preferred_plugin_ui: mode,
+            plugin_view_override: None,
+            ..Self::unconfigured()
+        }
+    }
+
+    /// The fields that do not depend on the saved plug-in view.
+    fn unconfigured() -> Self {
         Self {
             mode: MixerMode::Tracks,
             filters: [true; 8],
@@ -131,9 +143,16 @@ impl Default for MixerView {
             inputs: crate::audio_rec::InputChoice::default(),
             picker_search: String::new(),
             plugin_search: String::new(),
-            plugin_controls: false,
+            preferred_plugin_ui: PluginUiMode::default(),
+            plugin_view_override: None,
             plugin_editor: None,
         }
+    }
+}
+
+impl Default for MixerView {
+    fn default() -> Self {
+        Self::with_plugin_ui(crate::plugin_ui_prefs::load())
     }
 }
 
@@ -145,6 +164,8 @@ pub struct Meters {
     pub reduction: Vec<f32>,
     /// Level going into each track's Space Designer (linear).
     pub fx_input: Vec<f32>,
+    /// What each track's pitch corrector last heard, made and aimed at (MIDI notes; NaN: none).
+    pub pitch: Vec<[f32; 3]>,
     /// Gain reduction in dB and Space Designer input level of the Stereo Out strip's effects.
     pub master_reduction: f32,
     pub master_fx_input: f32,
@@ -575,12 +596,14 @@ fn fader_and_meter(
     let y_of = |f: f32| bottom - f * h;
     let w = area.width();
     let scale_col = Color32::from_gray(0x8e);
-    let tiny = FontId::proportional(6.5);
+    // Scale numbers were too small to read at 6.5 pt; 8 pt keeps them legible on every strip.
+    let tiny = FontId::proportional(8.0);
 
     // Columns, proportional to the strip width (Logic: fader left of centre, meter right).
     let fader_x = area.left() + (w * 0.30).max(22.0);
     let num_x = area.left() + w * 0.56;
-    let bar_w = 5.0;
+    // Wide strips get wider bars; narrow strips keep 5 px so both still fit.
+    let bar_w = if w >= 80.0 { 6.0 } else { 5.0 };
     let meter_left = (area.left() + w * 0.66).min(area.right() - 2.0 * bar_w - 6.0);
 
     // Fader scale: tick marks with small numbers, left of the slot.
@@ -697,7 +720,7 @@ fn fader_and_meter(
         }
     }
     if levels.0 > -60.0 || levels.1 > -60.0 || hold.0 > -60.0 || hold.1 > -60.0 {
-        ui.ctx().request_repaint();
+        crate::redraw::next_frame(ui.ctx());
     }
 
     // Fader cap: ReaperMetalThumb (Image 2)
@@ -1054,10 +1077,12 @@ fn insert_slot(
     }
     if have.is_some() && resp.double_clicked() {
         v.fx_window = Some((i, k));
-        v.plugin_controls = false;
+        v.plugin_view_override = None;
     }
     let mut act = None;
-    egui::Popup::menu(&resp).show(|ui| {
+    // Clicks inside the slot's menu, such as on the picker's search field, keep it open; the
+    // items close it themselves when they are chosen.
+    crate::plugin_picker::popup(&resp).show(|ui| {
         ui.set_min_width(150.0);
         if let Some(fx) = have {
             if ui.button(tr("Open")).clicked() {
@@ -1103,6 +1128,9 @@ fn insert_slot(
                 act = Some(InsertAct::Add(ins));
             }
             v.picker_search.clear();
+        }
+        // The menu stays open for clicks inside it (the search field), so a choice closes it.
+        if act.is_some() {
             ui.close();
         }
     });
@@ -1167,9 +1195,13 @@ fn apply_insert(p: &mut Project, v: &mut MixerView, i: usize, k: usize, act: Ins
             };
         }
         InsertAct::Bypass if filled => inserts[k].bypass = !inserts[k].bypass,
-        InsertAct::Open | InsertAct::Controls if filled => {
+        InsertAct::Open if filled => {
             v.fx_window = Some((i, k));
-            v.plugin_controls = matches!(act, InsertAct::Controls);
+            v.plugin_view_override = None;
+        }
+        InsertAct::Controls if filled => {
+            v.fx_window = Some((i, k));
+            v.plugin_view_override = Some(PluginUiMode::Sliders);
         }
         InsertAct::Move(d) if filled => {
             let to = k as isize + d;
@@ -2389,7 +2421,7 @@ fn draw_sends_on_faders(ui: &Ui, g: &egui::Painter, x: f32, cy: f32, bus: &mut O
 fn strip_visible(kind: TrackKind, filters: &[bool; 8]) -> bool {
     match kind {
         TrackKind::Audio => filters[0],
-        TrackKind::Instrument | TrackKind::Drummer => filters[1],
+        TrackKind::Instrument | TrackKind::Drummer | TrackKind::Aria => filters[1],
         TrackKind::Aux => filters[2],
         TrackKind::Bus => filters[3],
         TrackKind::Output => filters[5],
@@ -2490,8 +2522,23 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_ui_prefs::PluginUiMode;
     use egui::PointerButton;
     use prowave_engine::FxKind;
+
+    #[test]
+    fn mixer_defaults_to_the_saved_plugin_ui_mode() {
+        // `default()` must read the persisted preference rather than hard-code sliders. The
+        // round-trip of that file is covered in `plugin_ui_prefs`; this checks the wiring.
+        assert_eq!(
+            MixerView::default().preferred_plugin_ui,
+            crate::plugin_ui_prefs::load()
+        );
+        assert_eq!(
+            MixerView::with_plugin_ui(PluginUiMode::Editor).preferred_plugin_ui,
+            PluginUiMode::Editor
+        );
+    }
 
     /// A project with an audio-style track and an Aux track, and its mixer drawn in a window
     /// 1400 by 700 points.
@@ -2786,6 +2833,7 @@ mod tests {
         let meters = Meters {
             tracks: vec![(0.5, 0.4), (0.0, 0.0)],
             reduction: vec![6.0, 0.0],
+            pitch: Vec::new(),
             fx_input: vec![],
             master_reduction: 0.0,
             master_fx_input: 0.0,

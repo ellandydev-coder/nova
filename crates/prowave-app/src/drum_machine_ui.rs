@@ -19,7 +19,7 @@ const PAD_HOT: Color32 = Color32::from_rgb(0x5b, 0x8d, 0xd9);
 const SELECT: Color32 = Color32::from_rgb(0xff, 0x9f, 0x40);
 
 /// The name of MIDI key `key` (60 is C3, as in Logic).
-fn key_name(key: u8) -> String {
+pub(crate) fn key_name(key: u8) -> String {
     const NAMES: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];
@@ -171,7 +171,7 @@ fn editor(ui: &mut Ui, kit: &mut DrumsUse, s: &mut UiState) {
                 ui.label(tr("Sample"));
                 ui.horizontal(|ui| {
                     if ui.button(tr("Load Sample…")).clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
+                        if let Some(path) = crate::rfd::FileDialog::new()
                             .add_filter(
                                 "Audio",
                                 &["wav", "aif", "aiff", "flac", "ogg", "mp3", "caf", "m4a"],

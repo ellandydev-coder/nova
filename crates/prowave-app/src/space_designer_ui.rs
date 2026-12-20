@@ -664,7 +664,7 @@ fn body(
                 }
                 ui.separator();
                 if ui.button(tr("Load Impulse Response File…")).clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                    if let Some(path) = crate::rfd::FileDialog::new()
                         .add_filter(
                             "Audio",
                             &["wav", "aif", "aiff", "flac", "ogg", "mp3", "caf", "m4a"],

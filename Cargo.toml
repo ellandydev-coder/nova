@@ -22,6 +22,9 @@ members = [
     "crates/nova-vst3-host",
     "crates/nova-clap-host",
     "crates/prowave-android",
+    "crates/prowave-cantor",
+    "crates/prowave-dsp-kit",
+    "crates/prowave-signalman",
     "xtask",
 ]
 default-members = [
@@ -45,6 +48,9 @@ default-members = [
     "crates/nova-dsp",
     "crates/nova-vst3-host",
     "crates/nova-clap-host",
+    "crates/prowave-cantor",
+    "crates/prowave-dsp-kit",
+    "crates/prowave-signalman",
     "xtask",
 ]
 

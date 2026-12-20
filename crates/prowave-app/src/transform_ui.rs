@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn apply_changes_the_selected_notes_or_all_and_tells_the_engine() {
-        let mut p = Project::demo();
+        let mut p = Project::midi_fixture();
         let mut s = UiState::new();
         let before: Vec<u8> = p.tracks[0].regions[0]
             .notes
