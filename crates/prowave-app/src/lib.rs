@@ -1839,7 +1839,7 @@ fn start_midi_out(sync: &mut engine_sync::EngineSync) -> Option<midi_out::MidiOu
 /// Vulkan loader's harmless layer-manifest warnings from `wgpu_hal` are hidden).
 fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,wgpu_hal=error,prowave=info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,wgpu_hal=error,prowave=info,nova_clap_host=info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 

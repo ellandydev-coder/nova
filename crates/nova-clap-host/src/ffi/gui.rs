@@ -5,6 +5,30 @@ use super::{
     clap_window_handle, hostwin,
 };
 
+/// Drain chained callback requests without letting one plugin monopolize the UI.
+fn service_callbacks(pending: &std::sync::atomic::AtomicBool, mut run: impl FnMut()) {
+    for _ in 0..8 {
+        if !pending.swap(false, Ordering::Relaxed) {
+            break;
+        }
+        run();
+    }
+}
+
+#[test]
+fn idle_limits_chained_callbacks_and_preserves_the_next_request() {
+    let pending = std::sync::atomic::AtomicBool::new(true);
+    let mut count = 0;
+    service_callbacks(&pending, || {
+        count += 1;
+        pending.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(count, 8);
+    service_callbacks(&pending, || count += 1);
+    assert_eq!(count, 9);
+    assert!(!pending.load(Ordering::Relaxed));
+}
+
 // ---- editor (clap.gui) ---------------------------------------------------------------------
 
 /// True on the process's main thread (AppKit requires GUI calls there).
@@ -267,13 +291,13 @@ impl GuiLink {
         if !g.alive {
             return Vec::new();
         }
-        if self.host.callback.swap(false, Ordering::Relaxed) {
+        service_callbacks(&self.host.callback, || {
             // SAFETY: `plugin` is valid while `alive`; we copy its vtable struct.
             if let Some(f) = unsafe { (*g.plugin).on_main_thread } {
                 // SAFETY: live plugin, main thread, requested via `request_callback`.
                 unsafe { f(g.plugin) };
             }
-        }
+        });
         if g.created {
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
             if resize != 0
