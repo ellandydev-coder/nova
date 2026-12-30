@@ -206,6 +206,30 @@ fn audio(ui: &mut egui::Ui, s: &mut crate::UiState) {
                 });
             ui.end_row();
 
+            row_label(ui, tr("Input Device"));
+            let shown_in = prefs
+                .input_device
+                .as_deref()
+                .and_then(|id| s.audio_input_devices.iter().find(|d| d.id == id))
+                .map_or_else(|| tr("System Default").to_string(), |d| d.name.clone());
+            egui::ComboBox::from_id_salt("audio_input_device")
+                .selected_text(shown_in)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(prefs.input_device.is_none(), tr("System Default"))
+                        .clicked()
+                    {
+                        request = Some(prefs.with_input_device(None));
+                    }
+                    for d in &s.audio_input_devices {
+                        let on = prefs.input_device.as_deref() == Some(d.id.as_str());
+                        if ui.selectable_label(on, &d.name).clicked() {
+                            request = Some(prefs.with_input_device(Some(d.id.clone())));
+                        }
+                    }
+                });
+            ui.end_row();
+
             row_label(ui, tr("I/O Buffer Size"));
             ui.horizontal(|ui| {
                 let effective = prefs.buffer.or(info.as_ref().and_then(|i| i.buffer_frames));
@@ -228,6 +252,58 @@ fn audio(ui: &mut egui::Ui, s: &mut crate::UiState) {
                 }
                 ui.end_row();
             }
+
+            row_label(ui, tr("Sample Rate"));
+            let sr_options = [22050u32, 44100, 48000, 88200, 96000];
+            let sr_shown = prefs
+                .sample_rate
+                .or_else(|| info.as_ref().map(|i| i.sample_rate))
+                .map(|n| format!("{n} Hz"))
+                .unwrap_or_else(|| tr("Device Default").to_string());
+            egui::ComboBox::from_id_salt("audio_sample_rate")
+                .selected_text(sr_shown)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(prefs.sample_rate.is_none(), tr("Device Default"))
+                        .clicked()
+                    {
+                        request = Some(prefs.with_sample_rate(None));
+                    }
+                    for n in sr_options {
+                        if ui
+                            .selectable_label(prefs.sample_rate == Some(n), format!("{n} Hz"))
+                            .clicked()
+                        {
+                            request = Some(prefs.with_sample_rate(Some(n)));
+                        }
+                    }
+                });
+            ui.end_row();
+
+            row_label(ui, tr("Bit Depth"));
+            let bd_shown = prefs
+                .bit_depth
+                .map(|n| format!("{n} bit"))
+                .unwrap_or_else(|| tr("Device Default").to_string());
+            egui::ComboBox::from_id_salt("audio_bit_depth")
+                .selected_text(bd_shown)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(prefs.bit_depth.is_none(), tr("Device Default"))
+                        .clicked()
+                    {
+                        request = Some(prefs.with_bit_depth(None));
+                    }
+                    for n in [16u32, 24, 32] {
+                        if ui
+                            .selectable_label(prefs.bit_depth == Some(n), format!("{n} bit"))
+                            .clicked()
+                        {
+                            request = Some(prefs.with_bit_depth(Some(n)));
+                        }
+                    }
+                });
+            ui.end_row();
 
             row_label(ui, tr("Resulting Latency"));
             match info.as_ref().and_then(|i| i.latency_ms()) {
@@ -266,7 +342,7 @@ fn buffer_popup(
     egui::ComboBox::from_id_salt("audio_buffer_size")
         .selected_text(shown)
         .show_ui(ui, |ui| {
-            for n in prowave_engine::buffer_choices(range) {
+            for n in [64u32, 128, 256, 512, 1024, 2048] {
                 if ui
                     .selectable_label(prefs.buffer == Some(n), n.to_string())
                     .clicked()

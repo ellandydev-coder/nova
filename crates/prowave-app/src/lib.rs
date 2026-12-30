@@ -218,6 +218,8 @@ pub struct UiState {
     /// Help > Check for Updates Automatically.
     pub update_auto: bool,
     pub bottom: Bottom,
+    /// Whether the user has chosen a key signature in the transport bar.
+    pub key_chosen: bool,
     /// Last import error or engine warning, shown in the menu bar.
     pub status: Option<String>,
     pub tracks: tracks_area::TracksView,
@@ -245,9 +247,15 @@ pub struct UiState {
     pub audio_prefs: audio_prefs::AudioPrefs,
     /// A new output choice from Project Settings > Audio, carried out by `App` after the window.
     pub audio_request: Option<audio_prefs::AudioPrefs>,
+    /// Output prefs saved while recording temporarily switched away from ASIO.
+    pub record_output_backup: Option<audio_prefs::AudioPrefs>,
+    /// Whether the undo/redo arrows should be enabled this frame.
+    pub can_undo: bool,
+    pub can_redo: bool,
     /// The output devices and the buffer sizes the chosen device takes, read when the Audio
     /// tab is opened.
     pub audio_devices: Vec<prowave_engine::OutputDevice>,
+    pub audio_input_devices: Vec<prowave_engine::InputInfo>,
     pub audio_buffer_range: Option<(u32, u32)>,
     /// The Audio tab was shown last frame, so its lists are read once per opening.
     pub audio_tab_open: bool,
@@ -305,6 +313,8 @@ pub struct UiState {
     pub file_cmd: Option<file_commands::FileCmd>,
     /// A New / Open waiting for the answer to the "save changes?" prompt.
     pub ask_save: Option<file_commands::FileCmd>,
+    /// Whether the "¿Deseas guardar el proyecto?" prompt (Guardar button) is showing.
+    pub ask_save_home: bool,
     /// Inkwave: Paint Image to Audio, its dialog and the paintings running.
     pub inkwave: inkwave::InkwaveState,
     /// Lookout: the Spectrogram window.
@@ -323,13 +333,20 @@ pub struct UiState {
     pub light_menus: bool,
     /// The Project Chooser, while it covers the window (File > New from Template…).
     pub chooser: Option<start_screen::Chooser>,
+    // BandLab-style start screen shown on launch.
+    pub home_screen: bool,
+    /// Whether the saved-projects list is open on the start screen.
+    pub saved_projects_open: bool,
+    /// Whether the floating notes panel ("Bloc / Notas") is open.
+    pub notes_panel_open: bool,
+    /// Whether the BPM field on the control bar is being typed into.
+    pub bpm_editing: bool,
+    /// Text buffer for the BPM field while editing.
+    pub bpm_edit_buf: String,
     /// The user's interface size (1.0 = 100 %), on top of fitting small windows (`ui_scale`).
     pub ui_scale: f32,
     /// Edit > Undo / Redo picked this frame; run by `App` (which keeps the history).
     pub undo_cmd: Option<undo::UndoCmd>,
-    /// Whether there is something to undo / redo (greys the Edit entries).
-    pub can_undo: bool,
-    pub can_redo: bool,
     /// Mix > Edit Groups… window is open.
     pub show_groups: bool,
     /// Musical Typing: the computer keyboard as a MIDI keyboard (Window > Show Musical Typing).
@@ -369,8 +386,8 @@ impl UiState {
     fn new() -> Self {
         Self {
             show_mixer: true,
-            show_library: true,
-            show_inspector: true,
+            show_library: false,
+            show_inspector: false,
             show_lists: false,
             lists: event_list::ListView::default(),
             rec: recorder::Recorder::default(),
@@ -390,6 +407,7 @@ impl UiState {
             update_check: false,
             update_auto: true,
             bottom: Bottom::Mixer,
+            key_chosen: false,
             status: None,
             tracks: tracks_area::TracksView::default(),
             region_clip: Vec::new(),
@@ -410,7 +428,11 @@ impl UiState {
             audio_info: None,
             audio_prefs: audio_prefs::AudioPrefs::default(),
             audio_request: None,
+            record_output_backup: None,
+            can_undo: false,
+            can_redo: false,
             audio_devices: Vec::new(),
+            audio_input_devices: Vec::new(),
             audio_buffer_range: None,
             audio_tab_open: false,
             midi_panic: false,
@@ -440,6 +462,7 @@ impl UiState {
             audition: Vec::new(),
             file_cmd: None,
             ask_save: None,
+            ask_save_home: false,
             inkwave: inkwave::InkwaveState::default(),
             lookout: lookout_ui::LookoutView::default(),
             ask_revert: false,
@@ -449,10 +472,13 @@ impl UiState {
             hd_load: 0.0,
             light_menus: false,
             chooser: None,
+            home_screen: true,
+            saved_projects_open: false,
+            notes_panel_open: false,
+            bpm_editing: false,
+            bpm_edit_buf: String::new(),
             ui_scale: 1.0,
             undo_cmd: None,
-            can_undo: false,
-            can_redo: false,
             show_groups: false,
             typing: musical_typing::MusicalTyping::new(),
             show_plugin_manager: false,
@@ -480,7 +506,23 @@ impl UiState {
 
     /// Reads the system's output devices and the buffer sizes the chosen one takes.
     pub fn refresh_audio_list(&mut self) {
-        self.audio_devices = prowave_engine::output_devices();
+        let mut outputs = prowave_engine::output_devices();
+        let mut inputs = prowave_engine::input_devices();
+        for name in crate::audio_prefs::asio_drivers() {
+            let id = format!("asio:{name}");
+            outputs.push(prowave_engine::OutputDevice {
+                id: id.clone(),
+                name: format!("{name} (ASIO)"),
+            });
+            inputs.push(prowave_engine::InputInfo {
+                id,
+                name: format!("{name} (ASIO)"),
+                channels: 2,
+                is_default: false,
+            });
+        }
+        self.audio_devices = outputs;
+        self.audio_input_devices = inputs;
         self.audio_buffer_range = prowave_engine::buffer_range(self.audio_prefs.device.as_deref());
     }
 
@@ -488,6 +530,7 @@ impl UiState {
     /// into the old project, keeping which panels are shown.
     fn reset_views(&mut self) {
         self.status = None;
+        self.key_chosen = false;
         self.tracks = tracks_area::TracksView::default();
         self.mixer = mixer::MixerView::default();
         self.group_watch.reset();
@@ -563,10 +606,47 @@ impl App {
             );
             return;
         }
+        // Keep the playhead and stop the transport, then drop the old engine *before* opening
+        // the new one. ASIO (and some WASAPI devices) hold the audio device exclusively, so
+        // opening the new output while the old one is still alive fails with "device in use".
+        let was_playing = self.project.playing;
+        let saved_pos = if was_playing {
+            self.sync.as_mut().map(|s| s.engine.state().position_beats)
+        } else {
+            None
+        };
+        if let Some(pos) = saved_pos {
+            self.project.position_beats = pos;
+        }
+        if was_playing {
+            self.project.playing = false;
+            self.project.counting_in = false;
+        }
+        // Drop the old engine now, before trying to open the new output.
+        self.midi_out = None;
+        let old_sync = self.sync.take();
+        drop(old_sync);
+
+        // ASIO drivers can take a moment to release the device.
+        if self
+            .ui
+            .audio_prefs
+            .device
+            .as_deref()
+            .map_or(false, |d| d.starts_with("asio:"))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
         let engine = match start_engine(&prefs) {
             Ok(engine) => engine,
             Err(e) => {
                 tracing::warn!("audio output change refused: {e}");
+                // Try to reopen the previous output so the app is not left without audio.
+                if let Ok(engine) = start_engine(&self.ui.audio_prefs) {
+                    let mut sync = engine_sync::EngineSync::new(engine, &self.project);
+                    self.midi_out = start_midi_out(&mut sync);
+                    let _ = self.sync.replace(sync);
+                }
                 self.ui.status = Some(i18n::trf(
                     "Cannot use that audio output: {}. The current output keeps playing.",
                     &[&e],
@@ -574,19 +654,8 @@ impl App {
                 return;
             }
         };
-        // The new engine starts stopped, so the transport stops here too; the playhead is kept.
-        if self.project.playing {
-            if let Some(old) = self.sync.as_mut() {
-                self.project.position_beats = old.engine.state().position_beats;
-            }
-            self.project.playing = false;
-            self.project.counting_in = false;
-        }
-        // The MIDI sender goes first: its Drop ends its thread before the old engine is dropped.
-        self.midi_out = None;
         let mut sync = engine_sync::EngineSync::new(engine, &self.project);
         self.midi_out = start_midi_out(&mut sync);
-        // Dropping the old engine stops its stream.
         let _ = self.sync.replace(sync);
         // The monitoring feed of an open input went to the old engine: the input is opened again.
         self.ui.audio_rec.forget_input();
@@ -1343,15 +1412,39 @@ impl App {
 
     /// Audio inputs: opens the input while a track wants it and records the armed tracks.
     fn record_audio(&mut self, ctx: &egui::Context) {
+        // ASIO holds the device exclusively, so recording under ASIO switches the output to the
+        // default (WASAPI) device for the duration of the take, then restores ASIO afterwards.
+        let asio = self
+            .ui
+            .audio_prefs
+            .device
+            .as_deref()
+            .map_or(false, |d| d.starts_with("asio:"));
+        if self.project.recording
+            && asio
+            && self.ui.record_output_backup.is_none()
+            && !self.ui.audio_rec.active()
+        {
+            self.ui.record_output_backup = Some(self.ui.audio_prefs.clone());
+            let mut prefs = self.ui.audio_prefs.clone();
+            prefs.device = None;
+            self.restart_audio(prefs);
+        }
         let latency_us = self
             .sync
             .as_mut()
             .map_or(0, |sync| sync.engine.state().output_latency_us);
         let s = &mut self.ui;
-        match s
+        let outcome = s
             .audio_rec
-            .update(&mut s.mixer.inputs, &mut self.project, latency_us, ctx)
-        {
+            .update(&mut s.mixer.inputs, &mut self.project, latency_us, ctx);
+        let restore = match &outcome {
+            audio_rec::Outcome::Finished(_, _) | audio_rec::Outcome::Failed(_) => {
+                s.record_output_backup.take()
+            }
+            _ => None,
+        };
+        match outcome {
             audio_rec::Outcome::Finished(kept, warning) => {
                 if kept.is_some() {
                     s.tracks.set_primary(kept);
@@ -1360,9 +1453,16 @@ impl App {
                     s.status = warning;
                 }
             }
-            audio_rec::Outcome::Failed(message) => s.status = Some(message),
+            audio_rec::Outcome::Failed(message) => {
+                s.status = Some(message);
+            }
             audio_rec::Outcome::Nothing => {}
         }
+        drop(s);
+        if let Some(backup) = restore {
+            self.restart_audio(backup);
+        }
+        let s = &mut self.ui;
         // On Slipstream the engine monitors the device's own input, so the recorder's feed (on
         // another clock) is dropped instead of replacing it.
         let recorder_feed = s.audio_rec.take_feed();
@@ -1422,6 +1522,117 @@ impl App {
         self.show_recover_prompt(ctx);
         window_chrome::resize_edges(ctx);
     }
+
+    fn home_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let Some(menu) = self.native_menu.as_mut() {
+            menu.update(ctx, &mut self.project, &mut self.ui);
+        }
+        if let Some(cmd) = file_commands::pressed(ctx) {
+            self.ui.file_cmd = Some(cmd);
+        }
+        if let Some(sync) = self.sync.as_mut() {
+            sync.sync(&mut self.project);
+        }
+        top_bar(ui, &mut self.project, &mut self.ui);
+        let light = self.ui.light_menus;
+        let bg = if light { egui::Color32::WHITE } else { egui::Color32::BLACK };
+        let fg = if light { egui::Color32::BLACK } else { egui::Color32::WHITE };
+        let red = crate::theme::BANDLAB_RED;
+        let mut folder_clicked = false;
+        egui::Panel::bottom("home_bottom")
+            .frame(egui::Frame::new().fill(bg))
+            .show(ui, |ui| {
+                ui.add_space(10.0);
+                ui.columns(3, |cols| {
+                    cols[0].vertical_centered(|ui| {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                        let painter = ui.painter();
+                        let c = rect.center();
+                        let top = egui::pos2(c.x, rect.top() + 4.0);
+                        let left = egui::pos2(rect.left() + 4.0, c.y);
+                        let right = egui::pos2(rect.right() - 4.0, c.y);
+                        painter.add(egui::Shape::convex_polygon(vec![top, left, right], fg, egui::Stroke::NONE));
+                        let body = egui::Rect::from_min_max(egui::pos2(rect.left() + 8.0, c.y), egui::pos2(rect.right() - 8.0, rect.bottom() - 4.0));
+                        painter.rect_filled(body, egui::CornerRadius::same(2), fg);
+                        if resp.clicked() { self.ui.home_screen = true; }
+                    });
+                    cols[1].vertical_centered(|ui| {
+                        let btn = egui::Button::new(egui::RichText::new("+").size(22.0).color(egui::Color32::WHITE))
+                            .fill(red)
+                            .corner_radius(egui::CornerRadius::same(20));
+                        let resp = ui.add_sized(egui::vec2(40.0, 40.0), btn);
+                        if resp.clicked() {
+                            self.ui.file_cmd = Some(crate::file_commands::FileCmd::NewFrom(crate::start_screen::Template::Empty));
+                        }
+                    });
+                    cols[2].vertical_centered(|ui| {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                        crate::track_icons::draw_icon(ui.painter(), rect, crate::track_icons::IconKind::Folder);
+                        if resp.clicked() {
+                            folder_clicked = true;
+                            self.ui.saved_projects_open = !self.ui.saved_projects_open;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(bg))
+            .show(ui, |ui| {
+                crate::start_screen::home(ui, &mut self.ui, ctx);
+            });
+        if self.ui.saved_projects_open {
+            let screen = ctx.viewport_rect();
+            let width = (screen.width() / 8.0).max(160.0);
+            let pos = egui::pos2(screen.right() - width, screen.top());
+            let area_resp = egui::Area::new(egui::Id::new("saved_projects_panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.3)))
+                        .show(ui, |ui| {
+                            ui.set_width(width);
+                            ui.set_min_height(screen.height());
+                            ui.label(egui::RichText::new("Proyectos guardados").size(14.0).color(fg));
+                            let paths = self.ui.recent.paths().to_vec();
+                            if paths.is_empty() {
+                                ui.label(egui::RichText::new("No hay proyectos guardados").size(12.0).color(fg));
+                            } else {
+                                for p in paths {
+                                    let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Proyecto").to_string();
+                                    if ui.button(&name).clicked() {
+                                        self.ui.recent_pick = Some(p);
+                                        self.ui.file_cmd = Some(crate::file_commands::FileCmd::OpenRecent);
+                                        self.ui.saved_projects_open = false;
+                                    }
+                                }
+                            }
+                            if ui.button("Cerrar").clicked() {
+                                self.ui.saved_projects_open = false;
+                            }
+                        });
+                });
+            let panel_rect = area_resp.response.rect;
+            if !folder_clicked
+                && ctx.input(|i| i.pointer.any_click())
+            {
+                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    if !panel_rect.contains(p) {
+                        self.ui.saved_projects_open = false;
+                    }
+                }
+            }
+        }
+        if let Some(cmd) = self.ui.file_cmd.take() {
+            self.run_file_cmd(cmd, ctx);
+        }
+        self.handle_close_request(ctx);
+        self.show_save_prompt(ctx);
+        self.show_recover_prompt(ctx);
+        window_chrome::resize_edges(ctx);
+    }
 }
 
 impl eframe::App for App {
@@ -1466,6 +1677,10 @@ impl eframe::App for App {
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+        if self.ui.home_screen {
+            self.home_ui(ui, &ctx);
+            return;
         }
         if self.ui.chooser.is_some() {
             self.chooser_ui(ui, &ctx);
@@ -1549,23 +1764,13 @@ impl eframe::App for App {
         let s = &mut self.ui;
         self.semaphore.tick(&ctx, p, s, &meters);
 
+        s.can_undo = self.history.can_undo();
+        s.can_redo = self.history.can_redo();
         top_bar(ui, p, s);
         egui::Panel::top("control")
             .exact_size(58.0)
             .frame(egui::Frame::new().fill(egui::Color32::from_gray(0x47)))
             .show(ui, |ui| transport::control_bar(ui, p, s, master_peaks));
-        if s.show_library {
-            egui::Panel::left("library")
-                .exact_size(290.0)
-                .frame(egui::Frame::new())
-                .show(ui, |ui| library::show(ui, p, s));
-        }
-        if s.show_inspector {
-            egui::Panel::left("inspector")
-                .exact_size(inspector::WIDTH)
-                .frame(egui::Frame::new())
-                .show(ui, |ui| inspector::show(ui, p, s, &meters));
-        }
         if s.show_toolbar {
             egui::Panel::top("toolbar")
                 .exact_size(side_panes::TOOLBAR_HEIGHT)
@@ -1609,7 +1814,7 @@ impl eframe::App for App {
             });
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new())
+            .frame(egui::Frame::new().fill(egui::Color32::BLACK))
             .show(ui, |ui| tracks_area::show(ui, p, s, &meters));
         fx_ui::show(&ctx, p, s, &meters);
         plugin_manager::show(&ctx, p, s);
@@ -1768,6 +1973,7 @@ impl eframe::App for App {
         self.handle_close_request(&ctx);
         self.tidemark_tick(&ctx);
         self.show_save_prompt(&ctx);
+        self.show_save_home_prompt(&ctx);
         self.show_recover_prompt(&ctx);
         self.show_revert_prompt(&ctx);
         self.track_history(&ctx);
@@ -1799,6 +2005,12 @@ fn top_bar(ui: &mut egui::Ui, p: &mut Project, s: &mut UiState) {
 fn start_engine(
     prefs: &audio_prefs::AudioPrefs,
 ) -> Result<prowave_engine::Engine, prowave_engine::EngineError> {
+    if let Some(id) = prefs.device.as_deref() {
+        if id.starts_with("asio:") {
+            let sr = prefs.sample_rate.map(|n| n as f64).unwrap_or(48000.0);
+            return prowave_engine::Engine::start_asio(Some(id), sr, prefs.buffer);
+        }
+    }
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if prefs.slipstream && prefs.device.is_none() {
         match prowave_engine::Engine::start_slipstream(prefs.buffer) {
@@ -2294,7 +2506,7 @@ pub fn run_desktop() -> eframe::Result {
             redraw::set_software(cc.wgpu_render_state.as_ref().is_some_and(|rs| {
                 rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu
             }));
-            theme::apply(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx, false);
             // Cmd/Ctrl + = / - / 0 resize the interface through `ui_scale` instead, which
             // also keeps the fit for small windows.
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -2346,6 +2558,7 @@ pub fn run_desktop() -> eframe::Result {
                 project,
                 ui: UiState {
                     audio_prefs: prefs,
+                    home_screen: !(shots_dir.is_some() || shot_out.is_some() || bench_out.is_some()),
                     ..UiState::new()
                 },
                 sync,
@@ -2646,7 +2859,7 @@ pub fn run_android(app: android_activity::AndroidApp) -> eframe::Result {
         "ProTrack",
         opts,
         Box::new(|cc| {
-            theme::apply(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx, false);
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let project = Project::empty();
             let mut audio_error = None;

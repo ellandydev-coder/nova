@@ -161,7 +161,7 @@ impl App {
 
     fn do_file_cmd(&mut self, cmd: FileCmd, ctx: &egui::Context) {
         match cmd {
-            FileCmd::New | FileCmd::Close => self.replace(Project::empty(), None),
+            FileCmd::New | FileCmd::Close => self.replace(Project::blank(), None),
             FileCmd::NewFrom(t) => self.replace(t.project(), None),
             FileCmd::Open => {
                 if let Some(path) = open_dialog().set_title(tr("Open Project")).pick_file() {
@@ -275,6 +275,44 @@ impl App {
         self.ui.ask_revert = false;
         if revert {
             self.revert(ctx);
+        }
+        ctx.request_repaint();
+    }
+
+    /// "¿Deseas guardar el proyecto?" prompt for the Guardar button: saves, then returns to
+    /// the start screen.
+    pub fn show_save_home_prompt(&mut self, ctx: &egui::Context) {
+        if !self.ui.ask_save_home {
+            return;
+        }
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique(("file", "save_home_prompt"))).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("ProTrack");
+            ui.add_space(6.0);
+            ui.label("¿Deseas guardar el proyecto?");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Guardar").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancelar").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        let Some(save) = answer else {
+            return;
+        };
+        self.ui.ask_save_home = false;
+        if save {
+            let ok = self.save();
+            if ok {
+                self.ui.home_screen = true;
+            }
         }
         ctx.request_repaint();
     }
@@ -418,6 +456,7 @@ impl App {
         self.history.reset(&self.project);
         // A project is open now, so the Project Chooser has done its job.
         self.ui.chooser = None;
+        self.ui.home_screen = false;
     }
 }
 

@@ -13,8 +13,14 @@ pub const MAX_BUFFER: u32 = 8192;
 pub struct AudioPrefs {
     /// The output device's id (see `prowave_engine::OutputDevice::id`).
     pub device: Option<String>,
+    /// The input device's id (see `prowave_engine::InputInfo::id`), for reference.
+    pub input_device: Option<String>,
     /// The I/O buffer size in frames.
     pub buffer: Option<u32>,
+    /// Preferred sample rate in Hz (applied when the device supports it).
+    pub sample_rate: Option<u32>,
+    /// Preferred bit depth in bits (stored; the device's own format is used).
+    pub bit_depth: Option<u32>,
     /// Monitor through Slipstream (one audio thread for the default output and its input; macOS,
     /// Windows and Linux). Off unless asked for.
     pub slipstream: bool,
@@ -51,11 +57,23 @@ impl AudioPrefs {
                 if !id.is_empty() {
                     prefs.device = Some(id.to_string());
                 }
+            } else if let Some(id) = line.strip_prefix("input=") {
+                if !id.is_empty() {
+                    prefs.input_device = Some(id.to_string());
+                }
             } else if line.trim() == "slipstream=1" {
                 prefs.slipstream = true;
             } else if let Some(n) = line.strip_prefix("buffer=") {
                 if let Ok(n) = n.trim().parse::<u32>() {
                     prefs.buffer = Some(n.clamp(MIN_BUFFER, MAX_BUFFER));
+                }
+            } else if let Some(n) = line.strip_prefix("sample_rate=") {
+                if let Ok(n) = n.trim().parse::<u32>() {
+                    prefs.sample_rate = Some(n);
+                }
+            } else if let Some(n) = line.strip_prefix("bit_depth=") {
+                if let Ok(n) = n.trim().parse::<u32>() {
+                    prefs.bit_depth = Some(n);
                 }
             }
         }
@@ -72,8 +90,21 @@ impl AudioPrefs {
         {
             text.push_str(&format!("device={id}\n"));
         }
+        if let Some(id) = self
+            .input_device
+            .as_deref()
+            .filter(|id| !id.contains(['\n', '\r']))
+        {
+            text.push_str(&format!("input={id}\n"));
+        }
         if let Some(n) = self.buffer {
             text.push_str(&format!("buffer={n}\n"));
+        }
+        if let Some(n) = self.sample_rate {
+            text.push_str(&format!("sample_rate={n}\n"));
+        }
+        if let Some(n) = self.bit_depth {
+            text.push_str(&format!("bit_depth={n}\n"));
         }
         if self.slipstream {
             text.push_str("slipstream=1\n");
@@ -92,6 +123,33 @@ impl AudioPrefs {
             device,
             buffer,
             slipstream: self.slipstream,
+            input_device: self.input_device.clone(),
+            sample_rate: self.sample_rate,
+            bit_depth: self.bit_depth,
+        }
+    }
+
+    /// The same prefs with another input device.
+    pub fn with_input_device(&self, device: Option<String>) -> Self {
+        Self {
+            input_device: device,
+            ..self.clone()
+        }
+    }
+
+    /// The same prefs with another preferred sample rate.
+    pub fn with_sample_rate(&self, sample_rate: Option<u32>) -> Self {
+        Self {
+            sample_rate,
+            ..self.clone()
+        }
+    }
+
+    /// The same prefs with another preferred bit depth.
+    pub fn with_bit_depth(&self, bit_depth: Option<u32>) -> Self {
+        Self {
+            bit_depth,
+            ..self.clone()
         }
     }
 
@@ -101,6 +159,9 @@ impl AudioPrefs {
             device: self.device.clone(),
             buffer,
             slipstream: self.slipstream,
+            input_device: self.input_device.clone(),
+            sample_rate: self.sample_rate,
+            bit_depth: self.bit_depth,
         }
     }
 
@@ -110,6 +171,37 @@ impl AudioPrefs {
             slipstream,
             ..self.clone()
         }
+    }
+}
+
+/// The ASIO drivers registered on this computer (Windows only), read from the registry.
+/// Returns their names (for example "ASIO4ALL v2"). Empty on other systems or when none.
+pub fn asio_drivers() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut out = Vec::new();
+        for key in [r"HKLM\SOFTWARE\ASIO", r"HKLM\SOFTWARE\WOW6432Node\ASIO"] {
+            if let Ok(o) = std::process::Command::new("reg")
+                .args(["query", key])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&o.stdout);
+                for line in text.lines() {
+                    let line = line.trim();
+                    if let Some(idx) = line.rfind("\\ASIO\\") {
+                        let name = line[idx + "\\ASIO\\".len()..].trim();
+                        if !name.is_empty() && !out.iter().any(|x| x == name) {
+                            out.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 
@@ -126,7 +218,10 @@ mod tests {
     fn prefs(device: Option<&str>, buffer: Option<u32>) -> AudioPrefs {
         AudioPrefs {
             device: device.map(str::to_string),
+            input_device: None,
             buffer,
+            sample_rate: None,
+            bit_depth: None,
             slipstream: false,
         }
     }

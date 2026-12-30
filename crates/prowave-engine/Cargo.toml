@@ -38,13 +38,13 @@ alsa = "0.11"
 audio_thread_priority = "0.35"
 
 # Windows: our own WASAPI stream (IAudioClient3) for the smallest shared-mode period.
-[target.'cfg(windows)'.dependencies.windows]
-version = "0.62"
-features = [
+[target.'cfg(windows)'.dependencies]
+maolan-asio = "0.0.1"
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
     "Win32_Media_Multimedia",
     "Win32_System_Com",
     "Win32_System_Threading",
-]
+] }
