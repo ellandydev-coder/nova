@@ -19,7 +19,9 @@
 use crate::{Error, ParamInfo, PluginInfo, MAX_CHANGES};
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::ffi::{CString, OsString};
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -64,10 +66,12 @@ struct Shared {
 /// The shared memory, mapped. `owner` made it and takes its name away at the end.
 struct Map {
     shared: *mut Shared,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(unix)]
     name: CString,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(unix)]
     owner: bool,
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
 // SAFETY: `shared` points to a mapping that lives as long as `Map`, and `Shared` is all atomics.
@@ -83,7 +87,7 @@ impl Map {
         None
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(unix)]
     fn open(name: &str, create: bool) -> Option<Map> {
         let name = CString::new(name).ok()?;
         let size = std::mem::size_of::<Shared>();
@@ -128,13 +132,51 @@ impl Map {
         }
     }
 
+    #[cfg(windows)]
+    fn open(name: &str, create: bool) -> Option<Map> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE};
+        let size = std::mem::size_of::<Shared>();
+        let wname: Vec<u16> = name.trim_start_matches('/').chars().map(|c| c as u16).collect();
+        // prefix with Local
+        let mut prefixed = "Local\\".encode_utf16().collect::<Vec<u16>>();
+        prefixed.extend(wname.iter().copied());
+        prefixed.push(0);
+        unsafe {
+            let handle = if create {
+                CreateFileMappingW(
+                    windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    (size >> 32) as u32,
+                    size as u32,
+                    prefixed.as_ptr(),
+                )
+            } else {
+                // open existing
+                let h = windows_sys::Win32::System::Memory::OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, prefixed.as_ptr());
+                h
+            };
+            if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                return None;
+            }
+            // If created, ensure size (CreateFileMapping sets size). Zero-filled by OS.
+            let ptr = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size);
+            if ptr.Value.is_null() {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(Map { shared: ptr.Value as *mut Shared, handle })
+        }
+    }
+
     fn get(&self) -> &Shared {
         // SAFETY: the mapping lives as long as `self` and is at least one `Shared` long.
         unsafe { &*self.shared }
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(unix)]
 impl Drop for Map {
     fn drop(&mut self) {
         // SAFETY: the mapping was made by `open` with this size; the name is ours to remove.
@@ -147,11 +189,26 @@ impl Drop for Map {
     }
 }
 
+#[cfg(windows)]
+impl Drop for Map {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Memory::UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.shared.cast() });
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
 /// The named semaphore that wakes the plug-in's audio thread.
 struct Wake {
+    #[cfg(unix)]
     sem: *mut libc::sem_t,
+    #[cfg(unix)]
     name: CString,
+    #[cfg(unix)]
     owner: bool,
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
 // SAFETY: a POSIX semaphore may be posted and waited on from any thread.
@@ -160,6 +217,7 @@ unsafe impl Send for Wake {}
 unsafe impl Sync for Wake {}
 
 impl Wake {
+    #[cfg(unix)]
     fn open(name: &str, create: bool) -> Option<Wake> {
         let name = CString::new(name).ok()?;
         // SAFETY: `name` is NUL-terminated; the mode and first value are the variadic arguments
@@ -183,12 +241,33 @@ impl Wake {
         })
     }
 
+    #[cfg(windows)]
+    fn open(name: &str, _create: bool) -> Option<Wake> {
+        use windows_sys::Win32::System::Threading::CreateSemaphoreW;
+        let mut prefixed = "Local\\".encode_utf16().collect::<Vec<u16>>();
+        prefixed.extend(name.trim_start_matches('/').chars().map(|c| c as u16));
+        prefixed.push(0);
+        unsafe {
+            let h = CreateSemaphoreW(std::ptr::null(), 0, i32::MAX, prefixed.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            Some(Wake { handle: h })
+        }
+    }
+
+    #[cfg(unix)]
     fn post(&self) {
         // SAFETY: `sem` is open until `drop`.
         unsafe { libc::sem_post(self.sem) };
     }
+    #[cfg(windows)]
+    fn post(&self) {
+        unsafe { windows_sys::Win32::System::Threading::ReleaseSemaphore(self.handle, 1, std::ptr::null_mut()); }
+    }
 
     /// Waits until the other side posts (an interrupted wait starts again).
+    #[cfg(unix)]
     fn wait(&self) {
         // SAFETY: `sem` is open until `drop`.
         while unsafe { libc::sem_wait(self.sem) } != 0 {
@@ -197,8 +276,13 @@ impl Wake {
             }
         }
     }
+    #[cfg(windows)]
+    fn wait(&self) {
+        unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.handle, windows_sys::Win32::System::Threading::INFINITE); }
+    }
 }
 
+#[cfg(unix)]
 impl Drop for Wake {
     fn drop(&mut self) {
         // SAFETY: `sem` came from `sem_open`; the name is ours to remove.
@@ -208,6 +292,13 @@ impl Drop for Wake {
                 libc::sem_unlink(self.name.as_ptr());
             }
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Wake {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle); }
     }
 }
 
@@ -754,6 +845,7 @@ struct Out(Mutex<std::fs::File>);
 impl Out {
     /// Takes the process's standard output for the protocol and points the plug-in's prints at
     /// standard error instead.
+    #[cfg(unix)]
     fn take() -> Out {
         use std::os::fd::FromRawFd;
         // SAFETY: descriptors 1 and 2 are open in a process started with pipes; the copy of 1
@@ -763,6 +855,14 @@ impl Out {
             libc::dup2(2, 1);
             std::fs::File::from_raw_fd(if copy < 0 { 1 } else { copy })
         };
+        Out(Mutex::new(file))
+    }
+    #[cfg(windows)]
+    fn take() -> Out {
+        use std::os::windows::io::FromRawHandle;
+        // Duplicate the stdout handle so the protocol keeps writing to it.
+        let handle = unsafe { windows_sys::Win32::System::Console::GetStdHandle(windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE) };
+        let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
         Out(Mutex::new(file))
     }
 

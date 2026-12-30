@@ -1120,10 +1120,26 @@ fn pick_insert(pick: crate::plugin_picker::Pick) -> Option<Insert> {
             Some(Insert::new_hosted(crate::hosted_plugins::add(&info, None)))
         }
         crate::plugin_picker::Pick::Vst3 { id, .. } => {
-            nova_vst3_host::parse_id(&id).map(Insert::new_vst3)
+            let class_id = nova_vst3_host::parse_id(&id)?;
+            let hex: String = class_id.iter().map(|b| format!("{:02X}", b)).collect();
+            if let Some(info) = crate::hosted_plugins::catalog().iter().find(|i| {
+                i.format == crate::hosted_plugins::Format::Vst3
+                    && i.id.eq_ignore_ascii_case(&hex)
+            }) {
+                Some(Insert::new_hosted(crate::hosted_plugins::add(&info, None)))
+            } else {
+                Some(Insert::new_vst3(class_id))
+            }
         }
-        crate::plugin_picker::Pick::Clap { id, .. } => {
-            nova_clap_host::parse_id(&id).map(|s| Insert::new_clap(&s))
+        crate::plugin_picker::Pick::Clap { id, name } => {
+            let plugin_id = nova_clap_host::parse_id(&id)?;
+            if let Some(info) = crate::hosted_plugins::catalog().iter().find(|i| {
+                i.format == crate::hosted_plugins::Format::Clap && i.id == plugin_id
+            }) {
+                Some(Insert::new_hosted(crate::hosted_plugins::add(&info, None)))
+            } else {
+                Some(Insert::new_clap(plugin_id))
+            }
         }
     }
 }
