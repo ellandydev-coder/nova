@@ -211,6 +211,7 @@ pub fn clear() {
 }
 
 /// The names of the MIDI input ports on this computer.
+#[cfg(not(target_os = "android"))]
 pub fn input_ports() -> Vec<String> {
     let Ok(input) = midir::MidiInput::new("Pro Wave") else {
         return Vec::new();
@@ -221,6 +222,12 @@ pub fn input_ports() -> Vec<String> {
         .filter_map(|p| input.port_name(p).ok())
         .filter(|n| !n.to_lowercase().contains("through"))
         .collect()
+}
+
+/// Android has no desktop MIDI input backend.
+#[cfg(target_os = "android")]
+pub fn input_ports() -> Vec<String> {
+    Vec::new()
 }
 
 const NOTE_NAMES: [&str; 12] = [

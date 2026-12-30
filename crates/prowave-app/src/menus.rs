@@ -1302,13 +1302,23 @@ pub fn menu_bar(ui: &mut egui::Ui, p: &mut Project, s: &mut crate::UiState) -> f
         .style(menu_style(light))
         .config(egui::containers::menu::MenuConfig::new().style(menu_style(light)));
     bar.ui(ui, |ui| {
-        ui.label(
-            egui::RichText::new("ProTrack")
-                .strong()
-                .color(look(light).bar_text),
-        );
-        for (title, items) in MENUS {
-            menu(ui, title, items, p, s);
+        if cfg!(target_os = "android") {
+            ui.spacing_mut().interact_size.y = 40.0;
+            ui.menu_button("☰  ProTrack", |ui| {
+                ui.spacing_mut().interact_size.y = 36.0;
+                for (title, items) in MENUS {
+                    ui.menu_button(tr(title), |ui| entries(ui, items, p, s));
+                }
+            });
+        } else {
+            ui.label(
+                egui::RichText::new("ProTrack")
+                    .strong()
+                    .color(look(light).bar_text),
+            );
+            for (title, items) in MENUS {
+                menu(ui, title, items, p, s);
+            }
         }
         status_line(ui, p, s);
         ui.cursor().left()

@@ -64,7 +64,9 @@ struct Shared {
 /// The shared memory, mapped. `owner` made it and takes its name away at the end.
 struct Map {
     shared: *mut Shared,
+    #[cfg(not(target_os = "android"))]
     name: CString,
+    #[cfg(not(target_os = "android"))]
     owner: bool,
 }
 
@@ -74,6 +76,14 @@ unsafe impl Send for Map {}
 unsafe impl Sync for Map {}
 
 impl Map {
+    // Android lacks POSIX named shared memory. Refuse sandbox startup instead
+    // of silently running an external plug-in inside the recorder process.
+    #[cfg(target_os = "android")]
+    fn open(_: &str, _: bool) -> Option<Map> {
+        None
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn open(name: &str, create: bool) -> Option<Map> {
         let name = CString::new(name).ok()?;
         let size = std::mem::size_of::<Shared>();
@@ -124,6 +134,7 @@ impl Map {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl Drop for Map {
     fn drop(&mut self) {
         // SAFETY: the mapping was made by `open` with this size; the name is ours to remove.

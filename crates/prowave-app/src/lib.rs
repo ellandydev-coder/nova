@@ -1427,6 +1427,8 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "android")]
+        android_startup::poll(&mut self.project, &ctx);
         let _frame_time = bench::frame_timer();
         self.ui.has_path = self.path.is_some();
         let dt = ctx.input(|i| i.stable_dt) as f64;
@@ -2598,6 +2600,9 @@ mod tests {
 }
 
 
+#[cfg(any(test, target_os = "android"))]
+mod android_startup;
+
 #[cfg(target_os = "android")]
 pub fn run_android(app: android_activity::AndroidApp) -> eframe::Result {
     // Configure internal private directories for the Android sandbox (TMPDIR, HOME, XDG_CONFIG_HOME)
@@ -2621,10 +2626,14 @@ pub fn run_android(app: android_activity::AndroidApp) -> eframe::Result {
 
     init_logging();
     i18n::init();
-    project_io::remove_stale_media(std::time::Duration::from_secs(7 * 24 * 3600));
+    project_io::remove_stale_media(
+        std::time::Duration::from_secs(7 * 24 * 3600),
+        &tidemark::protected_media_dirs(&tidemark::root()),
+    );
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("ProTrack")
+        .with_decorations(false)
         .with_fullscreen(true);
 
     let backend = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::GL);
@@ -2648,7 +2657,7 @@ pub fn run_android(app: android_activity::AndroidApp) -> eframe::Result {
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-            let project = Project::empty();
+            let project = android_startup::project();
             let mut audio_error = None;
             let sync = match prowave_engine::Engine::start() {
                 Ok(e) => {

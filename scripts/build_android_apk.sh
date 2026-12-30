@@ -88,8 +88,8 @@ if [ ! -f "${PLATFORM}" ]; then
     PLATFORM=$(find "${SDK}/platforms" -name "android.jar" | sort -V | tail -n 1)
 fi
 
-MANIFEST="${ROOT_DIR}/crates/prowave-android/AndroidManifest.xml"
 PKG_DIR="${ROOT_DIR}/target/android-pkg"
+MANIFEST="${PKG_DIR}/AndroidManifest.xml"
 mkdir -p "${ROOT_DIR}/dist"
 mkdir -p "${PKG_DIR}"
 
@@ -116,9 +116,13 @@ rm -f "${UNALIGNED}" "${ALIGNED}" "${FINAL_APK}"
 
 # 3. Empaquetar con aapt y zipalign
 echo -e "\n\033[1;33m[3/4] Empaquetando recursos y alineando con zipalign...\033[0m"
+java scripts/PackageAndroid.java "$PKG_DIR"
+javac -encoding UTF-8 --release 8 -cp "$PLATFORM" -d "$PKG_DIR" "$PKG_DIR/Build.java" crates/prowave-android/ProWaveActivity.java
+"$BUILD_TOOLS/d8" --min-api 26 --lib "$PLATFORM" --output "$PKG_DIR" "$PKG_DIR/com/prowave/studio/ProWaveActivity.class"
 "${BUILD_TOOLS}/aapt" package -F "${UNALIGNED}" -M "${MANIFEST}" -I "${PLATFORM}" -f
 
 pushd "${PKG_DIR}" > /dev/null
+"$BUILD_TOOLS/aapt" add unaligned.apk classes.dex
 for t in "${TARGETS[@]}"; do
     "${BUILD_TOOLS}/aapt" add "unaligned.apk" "lib/${t}/libprowave_android.so"
 done
@@ -127,6 +131,7 @@ popd > /dev/null
 "${BUILD_TOOLS}/zipalign" -f -p 4 "${UNALIGNED}" "${ALIGNED}"
 
 # 4. Firmar APK
+if [[ "${PROWAVE_UNSIGNED:-}" == 1 ]]; then exit 0; fi
 echo -e "\n\033[1;33m[4/4] Firmando APK con apksigner (clave persistente)...\033[0m"
 KEYSTORE_DIR="${ROOT_DIR}/crates/prowave-android/keystore"
 KEYSTORE="${KEYSTORE_DIR}/prowave-debug.keystore"

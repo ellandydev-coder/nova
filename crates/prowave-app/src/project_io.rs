@@ -1387,6 +1387,15 @@ pub fn media_root() -> PathBuf {
 
 /// Where this session's audio recordings go until the project is saved.
 pub fn recordings_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(home) = std::env::var_os("HOME") {
+        // Keep mobile takes outside the disposable session cache across launches.
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        return PathBuf::from(home).join("Recordings").join(id.to_string());
+    }
     session_media_dir().join("recordings")
 }
 

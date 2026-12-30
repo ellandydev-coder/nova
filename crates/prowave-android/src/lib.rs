@@ -1,6 +1,8 @@
 //! Pro Wave Android App Entry Point
 //! Launches the complete Pro Wave DAW UI on Android via eframe/egui.
 
+#![cfg(target_os = "android")]
+
 #[no_mangle]
 fn android_main(app: android_activity::AndroidApp) {
     android_logger::init_once(
