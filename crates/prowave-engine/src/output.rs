@@ -244,8 +244,32 @@ pub fn clamp_buffer(n: u32, range: Option<(u32, u32)>) -> u32 {
 }
 
 /// The running audio output. Dropping it stops the sound.
+#[cfg(windows)]
+struct AsioHandle {
+    stream: maolan_asio::stream::Stream<'static>,
+    driver: Box<maolan_asio::driver::Driver>,
+    _guard: maolan_asio::com::ComGuard,
+    core_ptr: *mut crate::core::EngineCore,
+}
+
+#[cfg(windows)]
+impl Drop for AsioHandle {
+    fn drop(&mut self) {
+        // `stream` drops first (field order), then `driver`, then `_guard`,
+        // then we free the engine core.
+        if !self.core_ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.core_ptr));
+            }
+            self.core_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 enum Output {
     Cpal(#[allow(dead_code)] Stream),
+    #[cfg(windows)]
+    Asio(#[allow(dead_code)] AsioHandle),
     /// Windows: our own WASAPI stream with the smallest period the audio engine allows.
     #[cfg(windows)]
     Wasapi(#[allow(dead_code)] crate::wasapi::LowLatencyStream),
@@ -478,6 +502,145 @@ impl Engine {
     /// An engine with no sound card, for offline rendering: [`Engine::render_offline`] makes
     /// its audio as fast as the processor allows, with the same commands, streams and readers as
     /// a device engine. Nothing plays. It can be made on any thread, and needs no device.
+    #[cfg(windows)]
+    pub fn start_asio(
+        device_name: Option<&str>,
+        sample_rate: f64,
+        buffer_frames: Option<u32>,
+    ) -> Result<Self, EngineError> {
+        use maolan_asio::com;
+        use maolan_asio::driver::Driver;
+        use maolan_asio::registry;
+        use maolan_asio::stream::{Stream, StreamConfig};
+
+        let guard = com::initialize()
+            .map_err(|e| EngineError::Backend(format!("COM initialization failed: {e}")))?;
+        let drivers = registry::drivers()
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let wanted = device_name.map(|s| s.strip_prefix("asio:").unwrap_or(s));
+        let info = if let Some(w) = wanted {
+            drivers
+                .into_iter()
+                .find(|d| d.name == w)
+                .ok_or_else(|| EngineError::Backend(format!("ASIO driver not found: {w}")))?
+        } else {
+            drivers
+                .into_iter()
+                .next()
+                .ok_or(EngineError::NoOutputDevice)?
+        };
+        let mut driver = Driver::open(&info, &guard)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        // Driver::open already initializes the driver; calling init() again makes
+        // some drivers (e.g. FlexASIO) fail with "init() called more than once".
+
+        let rate = if driver.can_sample_rate(sample_rate) {
+            sample_rate
+        } else {
+            driver.sample_rate().unwrap_or(sample_rate)
+        };
+        if driver.sample_rate().unwrap_or(0.0) != rate {
+            let _ = driver.set_sample_rate(rate);
+        }
+        let (inputs, outputs) = driver
+            .channels()
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let num_outputs = (outputs as usize).min(2);
+        if num_outputs == 0 {
+            return Err(EngineError::NoOutputDevice);
+        }
+        let buffer_sizes = driver.buffer_sizes().ok();
+        let preferred = buffer_sizes.map(|b| b.preferred as u32).unwrap_or(512);
+        let buf = buffer_frames.unwrap_or(preferred).max(1);
+        let config = StreamConfig {
+            sample_rate: rate,
+            buffer_size: buf as usize,
+            num_inputs: 0,
+            num_outputs,
+        };
+
+        let (tx, rx) = RingBuffer::<Command>::new(1024);
+        let (gtx, grx) = RingBuffer::<Garbage>::new(GARBAGE_CAPACITY);
+        let shared = Arc::new(Shared::new());
+        let mut core = EngineCore::new(rate as u32, rx, gtx, shared.clone());
+        let readers = core.take_readers();
+        let state = readers
+            .state
+            .ok_or_else(|| EngineError::Backend("no state reader".into()))?;
+        let core_ptr = Box::into_raw(Box::new(core));
+        #[derive(Clone, Copy)]
+        struct CorePtr(*mut crate::core::EngineCore);
+        // SAFETY: the pointer is only dereferenced on the ASIO callback thread,
+        // which is the only thread that touches the core.
+        unsafe impl Send for CorePtr {}
+        unsafe impl Sync for CorePtr {}
+        let core_addr = core_ptr as usize;
+        let mut scratch = vec![0f32; buf as usize * 2];
+
+        let callback = move |mut ctx: maolan_asio::stream::CallbackContext| {
+            let frames = ctx.frames();
+            if scratch.len() < frames * 2 {
+                scratch.resize(frames * 2, 0.0);
+            }
+            let core = unsafe { &mut *(core_addr as *mut crate::core::EngineCore) };
+            core.set_device_info(frames as u32, 0);
+            core.process(&mut scratch[..frames * 2]);
+            let nout = ctx.num_outputs();
+            for ch in 0..nout {
+                let out = ctx.output(ch);
+                for i in 0..frames {
+                    out[i] = if ch == 0 {
+                        scratch[i * 2]
+                    } else {
+                        scratch[i * 2 + 1]
+                    };
+                }
+            }
+        };
+
+        let mut driver_box = Box::new(driver);
+        let mut stream = driver_box
+            .stream(&config, callback)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        stream
+            .start()
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let negotiated_frames = stream.buffer_size as u32;
+
+        // SAFETY: `driver_box` outlives `stream` because both are stored in
+        // `AsioHandle` with `stream` declared first (dropped first). The
+        // lifetime is erased to 'static for storage; the handle keeps the
+        // driver alive.
+        let stream: Stream<'static> = unsafe { std::mem::transmute(stream) };
+
+        let handle = AsioHandle {
+            stream,
+            driver: driver_box,
+            _guard: guard,
+            core_ptr: core_addr as *mut crate::core::EngineCore,
+        };
+
+        Ok(Self {
+            commands: CommandQueue {
+                tx,
+                garbage: grx,
+                credits: GARBAGE_CAPACITY,
+            },
+            shared,
+            state,
+            midi_out: readers.midi,
+            mtc_out: readers.mtc,
+            clock_out: readers.clock,
+            sample_rate: rate as u32,
+            device_name: info.name.clone(),
+            device_id: device_name.map(|s| s.to_string()),
+            buffer_frames: Some(negotiated_frames),
+            _output: Output::Asio(handle),
+            disk: DiskThread::spawn(),
+            offline: None,
+        })
+    }
+
     pub fn offline(sample_rate: u32) -> Result<Self, EngineError> {
         let (tx, rx) = RingBuffer::<Command>::new(1024);
         let (gtx, grx) = RingBuffer::<Garbage>::new(GARBAGE_CAPACITY);

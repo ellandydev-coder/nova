@@ -1,4 +1,4 @@
-//! Modern Dark look modelled on BandLab Studio design tokens.
+//! Modern Dark/Light look modelled on BandLab Studio design tokens.
 use egui::{Color32, CornerRadius, Stroke};
 
 // BandLab Surfaces
@@ -23,24 +23,43 @@ pub const TRACK_RED: Color32 = Color32::from_rgb(0xf1, 0x2d, 0x19);    // Vocals
 pub const TRACK_ORANGE: Color32 = Color32::from_rgb(0xfe, 0x69, 0x0d); // FX
 pub const TRACK_GOLD: Color32 = Color32::from_rgb(0xff, 0xaf, 0x14);   // Aux / Bus
 
-pub fn apply(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = PANEL;
-    v.extreme_bg_color = GRID_BG;
-    v.override_text_color = Some(TEXT);
-    v.widgets.noninteractive.bg_fill = PANEL;
-    v.widgets.inactive.bg_fill = CARD_BG;
-    v.widgets.inactive.weak_bg_fill = CARD_BG;
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x32, 0x32, 0x38);
-    v.widgets.active.weak_bg_fill = ACCENT_BLUE;
-    v.selection.bg_fill = ACCENT_BLUE;
-    let r = CornerRadius::same(6);
-    v.widgets.inactive.corner_radius = r;
-    v.widgets.hovered.corner_radius = r;
-    v.widgets.active.corner_radius = r;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x28, 0x28, 0x2e));
-    ctx.set_visuals(v);
+pub fn apply(ctx: &egui::Context, light: bool) {
+    if light {
+        let mut v = egui::Visuals::light();
+        v.panel_fill = Color32::WHITE;
+        v.window_fill = Color32::from_gray(245);
+        v.extreme_bg_color = Color32::from_gray(230);
+        v.override_text_color = Some(Color32::BLACK);
+        v.widgets.noninteractive.bg_fill = Color32::from_gray(245);
+        v.widgets.inactive.bg_fill = Color32::from_gray(235);
+        v.widgets.inactive.weak_bg_fill = Color32::from_gray(235);
+        v.widgets.hovered.weak_bg_fill = Color32::from_gray(220);
+        v.widgets.active.weak_bg_fill = ACCENT_BLUE;
+        v.selection.bg_fill = ACCENT_BLUE;
+        let r = CornerRadius::same(6);
+        v.widgets.inactive.corner_radius = r;
+        v.widgets.hovered.corner_radius = r;
+        v.widgets.active.corner_radius = r;
+        ctx.set_visuals(v);
+    } else {
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = BG;
+        v.window_fill = PANEL;
+        v.extreme_bg_color = GRID_BG;
+        v.override_text_color = Some(TEXT);
+        v.widgets.noninteractive.bg_fill = PANEL;
+        v.widgets.inactive.bg_fill = CARD_BG;
+        v.widgets.inactive.weak_bg_fill = CARD_BG;
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x32, 0x32, 0x38);
+        v.widgets.active.weak_bg_fill = ACCENT_BLUE;
+        v.selection.bg_fill = ACCENT_BLUE;
+        let r = CornerRadius::same(6);
+        v.widgets.inactive.corner_radius = r;
+        v.widgets.hovered.corner_radius = r;
+        v.widgets.active.corner_radius = r;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x28, 0x28, 0x2e));
+        ctx.set_visuals(v);
+    }
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(8.0, 4.0);

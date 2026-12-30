@@ -6,7 +6,8 @@
 use crate::file_browser::Tab;
 use crate::i18n::{tr, trf};
 use crate::{
-    model::{Project, SigPart},
+    audio_rec,
+    model::{Project, SigPart, TrackKind, MIN_BPM, MAX_BPM},
     Bottom, UiState,
 };
 use egui::epaint::text::{LayoutJob, TextFormat};
@@ -335,6 +336,26 @@ fn icon_metronome(g: &Painter, r: Rect, c: Color32) {
     g.line_segment([p + vec2(0.0, 3.0), p + vec2(4.5, -6.0)], stroke(c));
 }
 
+fn icon_undo(g: &Painter, r: Rect, c: Color32) {
+    g.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        "↶",
+        egui::FontId::proportional(16.0),
+        c,
+    );
+}
+
+fn icon_redo(g: &Painter, r: Rect, c: Color32) {
+    g.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        "↷",
+        egui::FontId::proportional(16.0),
+        c,
+    );
+}
+
 fn icon_list_editors(g: &Painter, r: Rect, c: Color32) {
     let p = r.center();
     for i in -1..=1 {
@@ -528,19 +549,13 @@ fn take_steps(leftover: &mut f32, delta_px: f32, px_per_step: f32) -> i32 {
 
 fn lcd(ui: &Ui, g: &Painter, p: &mut Project, rect: Rect, cpu_load: f32, hd_load: f32) {
     let pal = LcdColors::new(p.recording);
-    g.rect_filled(rect, 6.0, pal.bg);
-    g.rect_stroke(
-        rect,
-        6.0,
-        Stroke::new(1.0, Color32::from_gray(0x10)),
-        StrokeKind::Inside,
-    );
+    // BandLab-style: hide the whole LCD box.
+    let _ = (pal,);
     let top = rect.top() + 4.0;
     let bot = rect.center().y + 1.0;
     let x0 = rect.left();
 
-    // Column 1: SMPTE over bars/beats. Right-click the time for its frame rate and the MIDI
-    // Time Code ports.
+    // BandLab-style: hide the position counter visuals (Column 1), keep the right-click menu.
     let smpte = ui
         .interact(
             Rect::from_min_size(pos2(x0 + 4.0, rect.top()), vec2(150.0, bot - rect.top())),
@@ -549,56 +564,17 @@ fn lcd(ui: &Ui, g: &Painter, p: &mut Project, rect: Rect, cpu_load: f32, hd_load
         )
         .on_hover_text(tr("Right-click for the SMPTE and synchronization settings"));
     crate::widgets::context_menu(&smpte, |ui| crate::sync_menu::items(ui, p));
-    let mut job = LayoutJob::default();
-    lcd_seg(&mut job, &p.timecode(), 0, 18.0, pal.text, pal.dim);
-    g.galley(pos2(x0 + 8.0, top), g.layout_job(job), pal.text);
-    let pos = p.bbdt(p.position_beats);
-    g.galley(
-        pos2(x0 + 14.0, bot),
-        g.layout_job(position_job(pos, 18.0, pal.text, pal.dim)),
-        pal.text,
-    );
+    let _ = (top, bot);
 
-    // Column 2: left/right locators (dimmer).
+    // BandLab-style: hide the left/right locator counters.
     let l = p.bbdt(p.cycle_start);
     let r = p.bbdt(p.cycle_end);
-    g.galley(
-        pos2(x0 + 158.0, top + 1.0),
-        g.layout_job(position_job(l, 15.0, pal.mid, pal.dim)),
-        pal.mid,
-    );
-    g.galley(
-        pos2(x0 + 158.0, bot + 1.0),
-        g.layout_job(position_job(r, 15.0, pal.mid, pal.dim)),
-        pal.mid,
-    );
+    let _ = (l, r, top, bot);
 
-    // Column 3: tempo (drag vertically to change it, like Logic).
+    // BandLab-style: tempo moved to the bottom bar; hide it here.
     let tempo_rect = Rect::from_min_size(pos2(x0 + 252.0, rect.top()), vec2(84.0, rect.height()));
-    let resp = ui.interact(
-        tempo_rect,
-        egui::Id::unique(("control_bar", "tempo")),
-        Sense::drag(),
-    );
-    // With a Tempo track, this is the tempo at the playhead, and dragging changes that one.
-    let tempo_now = p.tempo_at(p.position_beats);
-    if resp.dragged() {
-        p.set_tempo_at(p.position_beats, tempo_now - resp.drag_delta().y * 0.5);
-    }
-    g.text(
-        pos2(tempo_rect.center().x, top),
-        Align2::CENTER_TOP,
-        format!("{:.4}", p.tempo_at(p.position_beats)),
-        FontId::proportional(18.0),
-        pal.text,
-    );
-    g.text(
-        pos2(tempo_rect.center().x, bot + 2.0),
-        Align2::CENTER_TOP,
-        tr("Keep Tempo"),
-        fitting_font(g, tr("Keep Tempo"), 13.5, 82.0),
-        pal.text,
-    );
+    let _ = tempo_rect;
+    // BandLab-style: hide "Keep Tempo" label.
 
     // Column 4: time signature / division. Drag the numerator or the denominator up or down,
     // like the tempo.
@@ -632,92 +608,15 @@ fn lcd(ui: &Ui, g: &Painter, p: &mut Project, rect: Rect, cpu_load: f32, hd_load
             p.step_signature_at(bar0, part, steps);
         }
     }
-    g.text(
-        pos2(sig_x, top),
-        Align2::CENTER_TOP,
-        {
-            let (num, den) = p.signature_of_bar(p.beats_to_bar(p.position_beats) as u32);
-            format!("{num}/{den}")
-        },
-        FontId::proportional(18.0),
-        pal.text,
-    );
-    g.text(
-        pos2(sig_x + 3.0, bot + 1.0),
-        Align2::CENTER_TOP,
-        "/16",
-        FontId::proportional(16.0),
-        pal.text,
-    );
+    // BandLab-style: hide time-signature visuals, keep drag interaction above.
 
-    // Column 5: MIDI in/out activity.
-    g.text(
-        pos2(x0 + 386.0, top + 3.0),
-        Align2::LEFT_TOP,
-        tr("No In"),
-        fitting_font(g, tr("No In"), 13.5, 84.0),
-        pal.text,
-    );
-    g.text(
-        pos2(x0 + 386.0, bot + 2.0),
-        Align2::LEFT_TOP,
-        tr("No Out"),
-        fitting_font(g, tr("No Out"), 13.5, 84.0),
-        pal.text,
-    );
+    // BandLab-style: hide MIDI in/out activity (Column 5).
 
-    // Column 6: CPU (audio-callback DSP load) and HD (disk streaming load) meters.
-    for (i, (label, load, hint)) in [
-        ("CPU", cpu_load, tr("Audio DSP load: {}%")),
-        ("HD", hd_load, tr("Disk streaming load: {}%")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let y = rect.top() + 12.0 + i as f32 * 18.0;
-        g.text(
-            pos2(x0 + 474.0, y),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(7.0),
-            pal.dim,
-        );
-        let m = Rect::from_min_size(pos2(x0 + 490.0, y - 2.0), vec2(40.0, 4.0));
-        g.rect_filled(m, 1.0, Color32::from_gray(0x2c));
-        let load = load.clamp(0.0, 1.0);
-        let fill = Rect::from_min_size(m.min, vec2(m.width() * load, m.height()));
-        let color = if load >= 0.9 {
-            Color32::from_rgb(0xe0, 0x40, 0x30)
-        } else {
-            pal.text
-        };
-        g.rect_filled(fill, 1.0, color);
-        let hover = m.expand2(vec2(14.0, 4.0)).with_min_x(x0 + 470.0);
-        ui.interact(
-            hover,
-            egui::Id::unique(("lcd", "meter", label)),
-            egui::Sense::hover(),
-        )
-        .on_hover_text(trf(hint, &[&format!("{:.0}", load * 100.0)]));
-    }
+    // BandLab-style: hide CPU and HD meters.
+    let _ = (cpu_load, hd_load);
 
-    // Chevron (display mode menu).
-    let c = pos2(rect.right() - 11.0, rect.center().y);
-    g.add(Shape::line(
-        vec![
-            c + vec2(-4.0, -2.0),
-            c + vec2(0.0, 2.0),
-            c + vec2(4.0, -2.0),
-        ],
-        Stroke::new(1.6, pal.mid),
-    ));
-    g.line_segment(
-        [
-            pos2(rect.right() - 22.0, rect.top() + 6.0),
-            pos2(rect.right() - 22.0, rect.bottom() - 6.0),
-        ],
-        Stroke::new(1.0, Color32::from_gray(0x2a)),
-    );
+    // BandLab-style: hide the LCD chevron.
+    let _ = ();
 }
 
 /// Level (0..1) for a peak amplitude: -60 dB at the left end, +6 dB at the right end.
@@ -873,184 +772,449 @@ pub fn control_bar(
     );
     let cy = bar.center().y;
 
-    // Left: Library / Inspector / Quick Help / Toolbar.
-    let left = [
-        (icon_library as IconFn, s.show_library),
-        (icon_inspector, s.show_inspector),
-        (icon_help, s.show_quick_help),
-        (icon_toolbar, s.show_toolbar),
-    ];
-    match segmented(ui, &g, bar.left() + 8.0, cy, "view", &left) {
-        Some(0) => s.show_library = !s.show_library,
-        Some(1) => s.show_inspector = !s.show_inspector,
-        Some(2) => s.show_quick_help = !s.show_quick_help,
-        Some(3) => s.show_toolbar = !s.show_toolbar,
-        _ => {}
-    }
-    // Smart Controls / Mixer / Editors.
-    let editors_on = s.bottom == Bottom::PianoRoll;
-    let mid = [
-        (icon_smart_controls as IconFn, s.light_menus),
-        (icon_mixer, s.show_mixer && s.bottom == Bottom::Mixer),
-        (icon_editors, editors_on),
-    ];
-    match segmented(ui, &g, bar.left() + PANES_LEFT, cy, "panes", &mid) {
-        // Switches the menu bar and its menus between dark and light (white).
-        Some(0) => s.light_menus = !s.light_menus,
-        Some(1) => {
-            s.show_mixer = !(s.show_mixer && s.bottom == Bottom::Mixer);
-            s.bottom = Bottom::Mixer;
-        }
-        Some(2) => {
-            s.bottom = if editors_on {
-                Bottom::Mixer
-            } else {
-                Bottom::PianoRoll
-            };
-        }
-        _ => {}
-    }
+    // BandLab-style bar: view/panes segmented buttons hidden.
+
+    // BandLab-style: hide the whole left group (metronome, bpm, time signature, key).
+    let bx = bar.left() + PANES_LEFT + PANES_WIDTH + PANES_GAP + 4.0;
+    let _ = bx;
 
     // Centre: LCD, transport to its left, count-in & co. to its right.
     let lcd_w = LCD_WIDTH;
     let lcd_rect = Rect::from_center_size(pos2(lcd_center_x(bar), cy), vec2(lcd_w, 44.0));
     lcd(ui, &g, p, lcd_rect, s.cpu_load, s.hd_load);
 
+    // BandLab-style: hide all transport buttons (rewind, forward, to-start, play, record, cycle).
     let tx = |dx: f32| pos2(lcd_rect.left() + dx, cy);
-    if tbutton(ui, &g, tx(-198.0), "rew", icon_rewind, None, ICON) {
-        // Back to the start of this bar, or of the one before when already there.
-        let bar = p.beats_to_bar(p.position_beats);
-        let back = if bar.fract() < 1e-6 {
-            bar - 1.0
-        } else {
-            bar.floor()
-        };
-        p.position_beats = p.bar_to_beats(back.max(0.0));
-    }
-    if tbutton(ui, &g, tx(-170.0), "ffw", icon_forward, None, ICON) {
-        p.position_beats = p.next_bar_start(p.position_beats);
-    }
-    if tbutton(ui, &g, tx(-142.0), "start", icon_to_start, None, ICON) {
-        p.position_beats = 0.0;
-    }
-    // Logic keeps the triangle while playing; only the background turns green.
+    let _ = tx;
+
+    let rx = |dx: f32| pos2(lcd_rect.right() + dx, cy);
+    // BandLab-style: hide low-latency, tuner, count-in and the right-hand metronome.
+    let _ = rx;
+
+    // BandLab-style: hide master volume slider and right editor icons.
+    // (Master volume remains reachable via the mixer; show a read-only dB label later.)
+    let _ = (master_peaks,);
+
+    // BandLab-style right group (visual): mastering preset, speaker, knob, dB, 3 icons.
+    let blue = Color32::from_rgb(0x2f, 0x93, 0xf5);
+    let _ = blue;
+    // BandLab-style: hide the mastering-preset block (bars icon + "Masterizando" + "Select Preset >").
+    let mp_x = bar.right() - 230.0;
+    let _ = mp_x;
+    // BandLab-style: hide speaker icon and white circle indicator.
+    let sp_x = bar.right() - 150.0;
+    let _ = sp_x;
+    let kc = pos2(bar.right() - 120.0, cy);
+    let _ = kc;
+    // BandLab-style: hide the "+0.0 dB" label.
+    let _ = ();
+    // BandLab-style: hide the three small icons at the end.
+    let _ = ();
+
+    // Centered transport group (BandLab-style): play, rewind-to-start, record, loop, time.
+    let center_x = bar.center().x;
+    let step = 46.0;
+    let start = center_x - 2.0 * step;
+    // Play.
+    let play_r = Rect::from_center_size(pos2(start, cy), vec2(30.0, 26.0));
     let play_icon: IconFn = icon_play;
     let play_bg = p.playing.then_some(PLAY_GREEN);
     if tbutton(
         ui,
         &g,
-        tx(-108.0),
-        "play",
+        play_r.center(),
+        "play2",
         play_icon,
         play_bg,
         if p.playing { Color32::WHITE } else { ICON },
     ) {
         p.playing = !p.playing;
     }
-    // Record: red dot (white dot on red while recording).
-    let rec_r = Rect::from_center_size(tx(-76.0), vec2(30.0, 26.0));
-    if p.recording {
-        g.rect_filled(rec_r, 6.0, REC_BUTTON_ON);
+    // Rewind to start (|<).
+    let rew_r = Rect::from_center_size(pos2(start + step, cy), vec2(30.0, 26.0));
+    if tbutton(ui, &g, rew_r.center(), "rew2", icon_to_start, None, ICON) {
+        p.position_beats = 0.0;
     }
-    g.circle_filled(
-        rec_r.center(),
-        6.5,
-        if p.recording { Color32::WHITE } else { REC_RED },
-    );
-    if clicked(ui, rec_r, "rec") {
+    // Record (red-orange circle).
+    let rec_r2 = Rect::from_center_size(pos2(start + 2.0 * step, cy), vec2(30.0, 26.0));
+    g.circle_filled(rec_r2.center(), 7.0, Color32::from_rgb(0xf5, 0x4a, 0x1c));
+    if clicked(ui, rec_r2, "rec2") {
         p.recording = !p.recording;
+        if p.recording {
+            // Make sure there is an audio track to record into.
+            if audio_rec::targets(p).is_empty() {
+                p.add_track(TrackKind::Audio);
+            }
+            // Recording also starts playback, so the timeline advances.
+            p.playing = true;
+        }
     }
-    // Capture Recording: red dot inside a ring.
-    let cap_r = Rect::from_center_size(tx(-48.0), vec2(30.0, 26.0));
-    g.circle_stroke(
-        cap_r.center(),
-        7.5,
-        Stroke::new(1.6, Color32::from_rgb(0xe8, 0x6a, 0x3a)),
-    );
-    g.circle_filled(cap_r.center(), 4.8, REC_RED);
-    if clicked(ui, cap_r, "capture") {
-        s.capture_cmd = true;
-    }
+    // Loop.
+    let loop_r = Rect::from_center_size(pos2(start + 3.0 * step, cy), vec2(30.0, 26.0));
     let cyc_bg = p.cycle.then_some(CYCLE_YELLOW);
     if tbutton(
         ui,
         &g,
-        tx(-18.0),
-        "cycle",
+        loop_r.center(),
+        "cycle2",
         icon_cycle,
         cyc_bg,
         if p.cycle { Color32::WHITE } else { ICON },
     ) {
         p.cycle = !p.cycle;
     }
-
-    let rx = |dx: f32| pos2(lcd_rect.right() + dx, cy);
-    let _low_latency = tbutton(ui, &g, rx(24.0), "lowlat", icon_low_latency, None, ICON);
-    let _tuner = tbutton(ui, &g, rx(54.0), "tuner", icon_tuner, None, ICON_DIM);
-    // Count-in "1234": purple when on.
-    let ci = Rect::from_center_size(rx(110.0), vec2(28.0, 24.0));
-    g.rect_filled(ci, 5.0, if p.count_in { PURPLE } else { SEG_BG });
+    // Time display.
+    let time_rect = Rect::from_min_size(pos2(start + 4.0 * step, cy - 10.0), vec2(62.0, 20.0));
+    // "Bloc / Notas" button to the right of the time display.
+    let bloc_rect = Rect::from_min_size(pos2(time_rect.right() + 12.0, cy - 11.0), vec2(96.0, 22.0));
+    let secs = p.tempo_map().seconds_at(p.position_beats);
+    let mins = (secs / 60.0).floor() as i64;
+    let rem = secs - mins as f64 * 60.0;
+    let whole = rem.floor() as i64;
+    let tenth = ((rem - whole as f64) * 10.0).round() as i64;
+    let time_str = format!("{:02}:{:02}.{}", mins, whole, tenth);
     g.text(
-        ci.center(),
-        Align2::CENTER_CENTER,
-        "1234",
-        FontId::proportional(10.0),
+        pos2(start + 4.0 * step, cy),
+        Align2::LEFT_CENTER,
+        time_str,
+        FontId::proportional(14.0),
         Color32::WHITE,
     );
-    if clicked(ui, ci, "countin") {
-        p.count_in = !p.count_in;
+    // "Bloc / Notas" button to the right of the time display.
+    g.text(
+        bloc_rect.center(),
+        Align2::CENTER_CENTER,
+        "Bloc / Notas",
+        FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+    let bloc_resp = ui.interact(bloc_rect, egui::Id::unique(("control_bar", "bloc_notas")), Sense::click());
+    g.rect_stroke(bloc_rect, 6.0, Stroke::new(1.2, Color32::from_gray(0x6a)), StrokeKind::Inside);
+    if bloc_resp.clicked() {
+        s.notes_panel_open = !s.notes_panel_open;
     }
-    let met_bg = p.metronome.then_some(PURPLE);
+
+    // Left group (BandLab-style, restored): metronome icon, BPM (draggable), time signature.
+    let ts_rect = Rect::from_min_size(pos2(start - 163.0, cy - 11.0), vec2(40.0, 22.0));
+    let bpm_rect = Rect::from_min_size(pos2(ts_rect.left() - 72.0, cy - 11.0), vec2(60.0, 22.0));
+    let metro_center = pos2(bpm_rect.left() - 24.0, cy);
+
+    // Metronome toggle (icon with stick).
     if tbutton(
         ui,
         &g,
-        rx(140.0),
-        "metronome",
+        metro_center,
+        "metro2",
         icon_metronome,
-        met_bg,
+        if p.metronome {
+            Some(Color32::from_rgb(0xf5, 0xc5, 0x18))
+        } else {
+            None
+        },
         if p.metronome {
             Color32::WHITE
         } else {
-            Color32::from_rgb(0xc0, 0xa8, 0xd8)
+            ICON
         },
     ) {
         p.metronome = !p.metronome;
     }
 
-    // Right: master volume, then List Editors / Note Pads / Loop Browser / Browsers.
-    // The volume sits after the metronome and before the icons, narrower if it must be.
-    let (vol_left, vol_w) = volume_span(rx(156.0).x, bar.right());
-    if vol_w > 0.0 {
-        let vol = Rect::from_min_size(pos2(vol_left, cy - 11.0), vec2(vol_w, 22.0));
-        master_volume(
-            ui,
-            &g,
-            p,
-            vol,
-            master_peaks,
-            egui::Id::unique(("control_bar", "master")),
-        );
+    // Undo/redo arrows beside the metronome.
+    let undo_center = pos2(metro_center.x - 34.0, cy);
+    let redo_center = pos2(metro_center.x - 68.0, cy);
+    if tbutton(
+        ui,
+        &g,
+        undo_center,
+        "undo2",
+        icon_undo,
+        None,
+        if s.can_undo { ICON } else { ICON_DIM },
+    ) && s.can_undo
+    {
+        s.undo_cmd = Some(crate::undo::UndoCmd::Undo);
     }
-    let right: [IconFn; 4] = [icon_list_editors, icon_note_pad, icon_loops, icon_browsers];
-    for (i, draw) in right.iter().enumerate() {
-        let c = pos2(bar.right() - 106.0 + i as f32 * 27.5, cy);
-        let shown = match i {
-            0 => s.show_lists,
-            1 => s.show_notes,
-            2 => s.browser.open == Some(Tab::Loops),
-            _ => s.browser.open == Some(Tab::Files),
-        };
-        let on = shown.then_some(crate::widgets::BLUE);
-        let color = if on.is_some() { Color32::WHITE } else { ICON };
-        if tbutton(ui, &g, c, &format!("right{i}"), *draw, on, color) {
-            match i {
-                0 => s.show_lists = !s.show_lists,
-                1 => s.show_notes = !s.show_notes,
-                2 => s.browser.toggle(Tab::Loops),
-                _ => s.browser.toggle(Tab::Files),
+    if tbutton(
+        ui,
+        &g,
+        redo_center,
+        "redo2",
+        icon_redo,
+        None,
+        if s.can_redo { ICON } else { ICON_DIM },
+    ) && s.can_redo
+    {
+        s.undo_cmd = Some(crate::undo::UndoCmd::Redo);
+    }
+
+    // BPM: "N bpm", draggable vertically to change the tempo, double-click to type.
+    let bpm_id = egui::Id::unique(("control_bar", "bpm2"));
+    let bpm_resp = ui
+        .interact(bpm_rect, bpm_id, Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text("Drag to change the tempo, double-click to type");
+    if !s.bpm_editing && bpm_resp.double_clicked() {
+        s.bpm_editing = true;
+        s.bpm_edit_buf = format!("{:.0}", p.tempo);
+    }
+    let mut bpm_leftover = ui.data(|d| d.get_temp::<f32>(bpm_id).unwrap_or(0.0));
+    if bpm_resp.drag_started() {
+        bpm_leftover = 0.0;
+    }
+    let bpm_steps = if !s.bpm_editing && bpm_resp.dragged() {
+        take_steps(&mut bpm_leftover, -bpm_resp.drag_delta().y, 4.0)
+    } else {
+        0
+    };
+    ui.data_mut(|d| d.insert_temp(bpm_id, bpm_leftover));
+    if bpm_steps != 0 {
+        let new_bpm = (p.tempo + bpm_steps as f32).clamp(MIN_BPM, MAX_BPM);
+        p.set_tempo_at(0.0, new_bpm);
+    }
+    g.rect_stroke(bpm_rect, 6.0, Stroke::new(1.2, Color32::from_gray(0x6a)), StrokeKind::Inside);
+    g.text(
+        bpm_rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{:.0} bpm", p.tempo),
+        FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+
+    // BPM typing overlay.
+    if s.bpm_editing {
+        let ctx = ui.ctx().clone();
+        let mut commit = false;
+        let mut cancel = false;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        egui::Area::new(egui::Id::new("bpm_edit_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(bpm_rect.min + vec2(2.0, 2.0))
+            .show(&ctx, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut s.bpm_edit_buf)
+                        .desired_width(bpm_rect.width() - 6.0)
+                        .font(FontId::proportional(12.0)),
+                );
+                if !resp.has_focus() {
+                    resp.request_focus();
+                }
+                if resp.lost_focus() {
+                    commit = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+            });
+        if cancel {
+            s.bpm_editing = false;
+            s.bpm_edit_buf.clear();
+        } else if commit {
+            if let Ok(v) = s.bpm_edit_buf.trim().parse::<f32>() {
+                if (20.0..=300.0).contains(&v) {
+                    p.set_tempo_at(0.0, v);
+                }
             }
+            s.bpm_editing = false;
+            s.bpm_edit_buf.clear();
         }
     }
+
+    // Time signature: "N/D", click to choose.
+    let ts_id = egui::Id::unique(("control_bar", "timesig2"));
+    let ts_resp = ui.interact(ts_rect, ts_id, Sense::click());
+    g.rect_stroke(ts_rect, 6.0, Stroke::new(1.2, Color32::from_gray(0x6a)), StrokeKind::Inside);
+    g.text(
+        ts_rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{}/{}", p.sig.0, p.sig.1),
+        FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+    egui::Popup::menu(&ts_resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(80.0);
+            for (n, d) in [(2u8, 4u8), (3, 4), (4, 4), (5, 4), (6, 8), (7, 8), (12, 8), (3, 8), (6, 4)] {
+                if ui.button(format!("{}/{}", n, d)).clicked() {
+                    p.set_signature_from(1, (n, d));
+                    ui.close();
+                }
+            }
+        });
+
+    // "Clave" selector button to the LEFT of the transport group.
+    // Placed with a clear gap to the left of Play (no overlap).
+    let clave_rect = Rect::from_min_size(pos2(start - 111.0, cy - 11.0), vec2(82.0, 22.0));
+    let clave_label = if s.key_chosen {
+        let key = p.key;
+        let (root, mode) = key.split_at(key.len().saturating_sub(3));
+        let mode = if mode == "min" { "Menor" } else { "Mayor" };
+        format!("{} {}", root, mode)
+    } else {
+        "Clave".to_string()
+    };
+    g.text(
+        clave_rect.center(),
+        Align2::CENTER_CENTER,
+        &clave_label,
+        FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+    let clave_resp = ui.interact(clave_rect, egui::Id::unique(("control_bar", "clave")), Sense::click());
+    g.rect_stroke(clave_rect, 6.0, Stroke::new(1.2, Color32::from_gray(0x6a)), StrokeKind::Inside);
+    let mut picked_key = false;
+    egui::Popup::menu(&clave_resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+        ui.set_min_width(200.0);
+        // mode tabs
+        let mut minor: bool = p.key.ends_with("min");
+        ui.horizontal(|ui| {
+            if ui.selectable_label(!minor, "Mayor").clicked() {
+                minor = false;
+                if s.key_chosen {
+                    let root = &p.key[..p.key.len().saturating_sub(3)];
+                    let mut candidates = vec![root.to_string()];
+                    match root {
+                        "C#" => candidates.push("Db".into()),
+                        "D#" => candidates.push("Eb".into()),
+                        "F#" => candidates.push("Gb".into()),
+                        "G#" => candidates.push("Ab".into()),
+                        "A#" => candidates.push("Bb".into()),
+                        "Db" => candidates.push("C#".into()),
+                        "Eb" => candidates.push("D#".into()),
+                        "Gb" => candidates.push("F#".into()),
+                        "Ab" => candidates.push("G#".into()),
+                        "Bb" => candidates.push("A#".into()),
+                        _ => {}
+                    }
+                    for r in candidates {
+                        let keystr = format!("{}maj", r);
+                        if let Some((name, _)) = crate::score::KEYS.iter().find(|(k, _)| *k == keystr.as_str()) {
+                            p.key = name;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ui.selectable_label(minor, "Menor").clicked() {
+                minor = true;
+                if s.key_chosen {
+                    let root = &p.key[..p.key.len().saturating_sub(3)];
+                    let mut candidates = vec![root.to_string()];
+                    match root {
+                        "C#" => candidates.push("Db".into()),
+                        "D#" => candidates.push("Eb".into()),
+                        "F#" => candidates.push("Gb".into()),
+                        "G#" => candidates.push("Ab".into()),
+                        "A#" => candidates.push("Bb".into()),
+                        "Db" => candidates.push("C#".into()),
+                        "Eb" => candidates.push("D#".into()),
+                        "Gb" => candidates.push("F#".into()),
+                        "Ab" => candidates.push("G#".into()),
+                        "Bb" => candidates.push("A#".into()),
+                        _ => {}
+                    }
+                    for r in candidates {
+                        let keystr = format!("{}min", r);
+                        if let Some((name, _)) = crate::score::KEYS.iter().find(|(k, _)| *k == keystr.as_str()) {
+                            p.key = name;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        ui.separator();
+        // natural notes row
+        ui.horizontal(|ui| {
+            for note in ["C", "D", "E", "F", "G", "A", "B"] {
+                if ui.button(note).clicked() {
+                    let keystr = if minor { format!("{}min", note) } else { format!("{}maj", note) };
+                    if let Some((name, _)) = crate::score::KEYS.iter().find(|(k, _)| *k == keystr.as_str()) {
+                        p.key = name;
+                        picked_key = true;
+                    }
+                    ui.close();
+                }
+            }
+        });
+        // black keys row
+        ui.horizontal(|ui| {
+            for label in ["C#/Db", "D#/Eb", "F#/Gb", "G#/Ab", "A#/Bb"] {
+                if ui.button(label).clicked() {
+                    let base = label.split('/').next().unwrap();
+                    let keystr = if minor { format!("{}min", base) } else { format!("{}maj", base) };
+                    let mut chosen = keystr.clone();
+                    let exists = crate::score::KEYS.iter().any(|(k, _)| *k == chosen.as_str());
+                    if !exists {
+                        let flat = label.split('/').nth(1).unwrap_or(base);
+                        let alt = if minor { format!("{}min", flat) } else { format!("{}maj", flat) };
+                        if crate::score::KEYS.iter().any(|(k, _)| *k == alt.as_str()) {
+                            chosen = alt;
+                        }
+                    }
+                    if let Some((name, _)) = crate::score::KEYS.iter().find(|(k, _)| *k == chosen.as_str()) {
+                        p.key = name;
+                        picked_key = true;
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
+    if picked_key {
+        s.key_chosen = true;
+    }
+
+    // Floating notes panel ("Bloc / Notas").
+    if s.notes_panel_open {
+        let ctx = ui.ctx().clone();
+        let screen = ctx.viewport_rect();
+        let width = (screen.width() / 4.0).max(260.0);
+        let height = (screen.height() / 2.0).max(200.0);
+        let pos = pos2(screen.right() - width - 20.0, screen.top() + 60.0);
+        egui::Area::new(egui::Id::new("notes_panel_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::BLACK)
+                    .stroke(Stroke::new(1.0, Color32::from_gray(0x6a)))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.set_min_height(height);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Bloc / Notas").color(Color32::WHITE).strong());
+                            if ui.button("Cerrar").clicked() {
+                                s.notes_panel_open = false;
+                            }
+                        });
+                        egui::ScrollArea::vertical()
+                            .max_height(height - 40.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut p.notes)
+                                        .desired_width(width - 16.0),
+                                );
+                            });
+                    });
+            });
+    }
+
+    // Gray rounded frames around each transport button.
+    let gray = Color32::from_gray(0x6a);
+    let frame_r = |r: Rect| {
+        g.rect_stroke(r, 6.0, Stroke::new(1.2, gray), StrokeKind::Inside);
+    };
+    frame_r(play_r);
+    frame_r(rew_r);
+    frame_r(rec_r2);
+    frame_r(loop_r);
+    frame_r(time_rect);
 }
 
 /// Master volume slider: its usual place and width (140 points, 188 from the right edge),

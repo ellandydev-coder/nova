@@ -65,7 +65,11 @@ impl Template {
         };
         let mut p = Project::empty();
         match self {
-            Template::Empty => return p,
+            Template::Empty => {
+                p.tracks.clear();
+                p.selected_track = 0;
+                return p;
+            }
             Template::Songwriter => {
                 p.tracks = vec![
                     track("Steinway Grand Piano", TrackKind::Instrument, None),
@@ -431,4 +435,63 @@ mod tests {
         choose(choice(&c, &[]).unwrap(), &mut s);
         assert_eq!(s.file_cmd, Some(FileCmd::NewFrom(Template::Empty)));
     }
+}
+
+/// BandLab-style start screen: black/white, "Nuevo Proyecto +" centered, bottom bar with 3 icons,
+/// sun toggle top-right.
+pub fn home(ui: &mut egui::Ui, s: &mut UiState, ctx: &egui::Context) {
+    let light = s.light_menus;
+    let fg = if light {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+
+    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+        // Title top-left and sun toggle top-right.
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Pro Track").size(22.0).color(egui::Color32::WHITE).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                if resp.clicked() {
+                    s.light_menus = !s.light_menus;
+                    crate::theme::apply(ctx, s.light_menus);
+                }
+                let c = rect.center();
+                let r = 8.0;
+                let painter = ui.painter();
+                painter.circle_filled(c, r, fg);
+                for i in 0..8 {
+                    let ang = i as f32 * std::f32::consts::TAU / 8.0;
+                    let p0 = c + vec2(ang.cos(), ang.sin()) * (r + 3.0);
+                    let p1 = c + vec2(ang.cos(), ang.sin()) * (r + 7.0);
+                    painter.line_segment([p0, p1], Stroke::new(2.0, fg));
+                }
+            });
+        });
+
+        let avail = ui.available_height();
+        ui.add_space((avail - 24.0) * 0.5);
+        ui.vertical_centered(|ui| {
+            let txt = egui::RichText::new("Nuevo Proyecto +").size(16.0).color(fg);
+            let btn = egui::Button::new(txt).frame(false);
+            if ui.add(btn).clicked() {
+                s.file_cmd = Some(FileCmd::NewFrom(Template::Empty));
+            }
+            ui.add_space(8.0);
+            let txt2 = egui::RichText::new("Studio").size(16.0).color(fg);
+            let btn2 = egui::Button::new(txt2).frame(false);
+            if ui.add(btn2).clicked() {
+                let paths = s.recent.paths();
+                if let Some(first) = paths.first() {
+                    s.recent_pick = Some(first.clone());
+                    s.file_cmd = Some(FileCmd::OpenRecent);
+                } else {
+                    s.status = Some("No hay proyectos guardados".into());
+                }
+            }
+        });
+
+
+    });
 }

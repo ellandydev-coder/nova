@@ -14,6 +14,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Key, KeyboardShortcut, Modifiers
 const FILE: &[&str] = &[
     "New…",
     "New from Template…",
+    "Home",
     "Open…",
     "Open Recent",
     "-",
@@ -700,6 +701,7 @@ pub(crate) fn enabled(label: &str, p: &Project, s: &crate::UiState) -> bool {
         | "Piano Roll"
         | "Bigger Interface"
         | "Smaller Interface"
+        | "Home"
         | "Actual Interface Size" => true,
         _ => false,
     }
@@ -853,6 +855,7 @@ pub(crate) fn apply(label: &str, p: &mut Project, s: &mut crate::UiState) {
                 Bottom::PianoRoll
             }
         }
+        "Home" => s.home_screen = true,
         "New from Template…" => s.chooser = Some(crate::start_screen::Chooser::templates()),
         // Track > New: a software instrument track, as the + button above the tracks adds.
         "New" => {
@@ -1321,6 +1324,20 @@ pub fn menu_bar(ui: &mut egui::Ui, p: &mut Project, s: &mut crate::UiState) -> f
             }
         }
         status_line(ui, p, s);
+        if !(s.home_screen || s.chooser.is_some()) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Leave room for the window's minimize/maximize/close buttons.
+                ui.add_space(130.0);
+                if ui.button("⚙").clicked() {
+                    s.settings_tab = Some(SettingsTab::Audio);
+                    s.audio_tab_open = false;
+                    s.refresh_audio_list();
+                }
+                if ui.button("Guardar").clicked() {
+                    s.ask_save_home = true;
+                }
+            });
+        }
         ui.cursor().left()
     })
     .inner

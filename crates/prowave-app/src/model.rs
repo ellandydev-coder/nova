@@ -1355,6 +1355,15 @@ impl Project {
         p
     }
 
+    /// A new project with no tracks at all (the user adds them).
+    pub fn blank() -> Self {
+        let mut p = Self::empty();
+        p.tracks.clear();
+        p.selected_track = 0;
+        p.name = "Untitled".into();
+        p
+    }
+
     pub fn demo() -> Self {
         let blue = Color32::from_rgb(0x2f, 0x93, 0xf5);    // BandLab Electric Blue (Drums)
         let purple = Color32::from_rgb(0xb3, 0x01, 0xff);  // BandLab Vivid Purple (Bass)

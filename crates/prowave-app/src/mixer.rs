@@ -365,45 +365,20 @@ fn pan_knob(
         out.stopped |= resp.drag_stopped();
     }
 
-    // 1. Outer glowing LED arc ring (Logic touch / reference image style)
-    let ring_r = 13.0;
-    let track_col = Color32::from_rgb(0x1e, 0x22, 0x2c);
-    let led_col = Color32::from_rgb(0x00, 0xee, 0x72);
-
-    let n_pts = 24;
-    let track_pts: Vec<Pos2> = (0..=n_pts)
-        .map(|i| {
-            let deg = -135.0 + i as f32 * (270.0 / n_pts as f32);
-            let a = (deg - 90.0).to_radians();
-            c + vec2(a.cos(), a.sin()) * ring_r
-        })
-        .collect();
-    g.add(Shape::line(track_pts, Stroke::new(2.2, track_col)));
-
     let val = value.clamp(-1.0, 1.0);
-    let arc_steps = 14;
-    let active_pts: Vec<Pos2> = (0..=arc_steps)
-        .map(|i| {
-            let t = i as f32 / arc_steps as f32;
-            let deg = -135.0 + (val * 0.5 + 0.5) * 270.0 * t;
-            let a = (deg - 90.0).to_radians();
-            c + vec2(a.cos(), a.sin()) * ring_r
-        })
-        .collect();
-    g.add(Shape::line(active_pts, Stroke::new(2.4, led_col)));
-
-    // 2. Dark knob cap in center
-    let knob_r = 9.5;
-    g.circle_filled(c, knob_r, Color32::from_rgb(0x18, 0x1a, 0x22));
-    g.circle_stroke(c, knob_r, Stroke::new(1.0, Color32::from_rgb(0x32, 0x36, 0x46)));
-
-    // 3. Crisp white pointer needle on the knob
-    let angle = (-90.0 + (val * 0.5 + 0.5) * 270.0 - 135.0).to_radians();
-    let dir = vec2(angle.cos(), angle.sin());
-    g.line_segment(
-        [c + dir * 2.5, c + dir * (knob_r - 1.2)],
-        Stroke::new(1.8, Color32::WHITE),
-    );
+    // Small round white knob with L/R labels, matching the track header.
+    g.circle_filled(c, 6.0, Color32::from_gray(0xf0));
+    g.circle_stroke(c, 6.0, Stroke::new(1.0, Color32::from_gray(0x90)));
+    for k in 0..8 {
+        let ang = k as f32 * std::f32::consts::TAU / 8.0;
+        let pt = c + vec2(ang.cos(), ang.sin()) * 8.0;
+        g.circle_filled(pt, 0.8, Color32::from_gray(0x80));
+    }
+    let ang = val * std::f32::consts::PI * 0.75;
+    let notch = c + vec2(ang.sin(), -ang.cos()) * 4.0;
+    g.line_segment([c, notch], Stroke::new(1.5, Color32::from_gray(0x30)));
+    g.text(pos2(c.x - 11.0, c.y), Align2::RIGHT_CENTER, "L", FontId::proportional(9.0), Color32::from_gray(0x80));
+    g.text(pos2(c.x + 11.0, c.y), Align2::LEFT_CENTER, "R", FontId::proportional(9.0), Color32::from_gray(0x80));
 
     out
 }
@@ -634,13 +609,9 @@ fn fader_and_meter(
         );
     }
 
-    // Fader slot rail (from ReaperFader.qml)
-    let slot_r = Rect::from_min_max(pos2(fader_x - 1.0, top), pos2(fader_x + 1.0, bottom));
-    g.rect_filled(slot_r, 0.0, Color32::from_rgb(0x00, 0x00, 0x00));
-    g.line_segment(
-        [slot_r.right_top(), slot_r.right_bottom()],
-        Stroke::new(1.0, Color32::from_rgb(0x38, 0x38, 0x38)),
-    );
+    // Fader slot rail: thin white line, matching the track header.
+    let slot_r = Rect::from_min_max(pos2(fader_x - 0.5, top), pos2(fader_x + 0.5, bottom));
+    g.rect_filled(slot_r, 0.0, Color32::WHITE);
 
     // Meter bars with peak-hold lines (hold falls back at 12 dB/s).
     let hold_id = id.with("hold");
@@ -745,7 +716,12 @@ fn fader_and_meter(
         out.started |= resp.drag_started();
         out.stopped |= resp.drag_stopped();
     }
-    draw_reaper_metal_thumb(g, cap);
+    // White console-style thumb (small ball), matching the track header.
+    let thumb_c = cap.center();
+    g.circle_filled(pos2(thumb_c.x + 1.0, thumb_c.y + 1.0), 7.0, Color32::from_black_alpha(80));
+    g.circle_filled(thumb_c, 7.0, Color32::from_gray(0xf0));
+    g.circle_stroke(thumb_c, 7.0, Stroke::new(1.0, Color32::from_gray(0x90)));
+    g.circle_filled(pos2(thumb_c.x - 2.0, thumb_c.y - 2.0), 2.0, Color32::from_white_alpha(180));
     out
 }
 
@@ -838,12 +814,7 @@ fn strip_keys(p: &Project, v: &MixerView) -> Vec<StripKey> {
                 .collect(),
         }
     };
-    if v.filters[5] {
-        keys.push(StripKey::StereoOut);
-    }
-    if v.filters[6] && v.mode != MixerMode::Single {
-        keys.push(StripKey::Master);
-    }
+    // Stereo Out and Master strips are never shown in the mixer (hidden permanently).
     keys
 }
 
@@ -1323,18 +1294,28 @@ pub fn channel_strip(
             p.selected_track = i;
         }
     }
-    let bg = if selected && name_style == NameStyle::Coloured {
-        STRIP_SEL
-    } else {
-        STRIP_BG
-    };
     let strip_cr = CornerRadius::same(6);
-    g.rect_filled(strip, strip_cr, bg);
+    // Card with blue-grey gradient, matching the track header.
+    let top_c = Color32::from_rgb(0x1e, 0x22, 0x30);
+    let bot_c = Color32::from_rgb(0x14, 0x17, 0x22);
+    for y in 0..(strip.height() as i32) {
+        let t = y as f32 / strip.height().max(1.0);
+        let c = Color32::from_rgb(
+            (top_c.r() as f32 * (1.0 - t) + bot_c.r() as f32 * t) as u8,
+            (top_c.g() as f32 * (1.0 - t) + bot_c.g() as f32 * t) as u8,
+            (top_c.b() as f32 * (1.0 - t) + bot_c.b() as f32 * t) as u8,
+        );
+        g.rect_filled(
+            Rect::from_min_size(pos2(strip.left(), strip.top() + y as f32), vec2(strip.width(), 1.0)),
+            0.0,
+            c,
+        );
+    }
     g.rect_stroke(
         strip,
         strip_cr,
-        Stroke::new(1.0, Color32::from_rgb(0x24, 0x27, 0x32)),
-        StrokeKind::Inside,
+        Stroke::new(1.0, Color32::from_rgb(0x2a, 0x2e, 0x3e)),
+        StrokeKind::Outside,
     );
     let inner_w = strip.width() - 8.0;
     let sx = strip.left() + 4.0;
@@ -1366,6 +1347,16 @@ pub fn channel_strip(
         ),
         StripKey::Master => (tr("Master").to_string(), MASTER_PINK, vec![], None, None),
     };
+    // Vertical colour bar on the right, matching the track header.
+    let bar_w = 4.0;
+    g.rect_filled(
+        Rect::from_min_max(
+            pos2(strip.right() - bar_w, strip.top() + 6.0),
+            pos2(strip.right(), strip.bottom() - 6.0),
+        ),
+        2.0,
+        color,
+    );
     let beat = p.position_beats;
     let eq_params = match key {
         StripKey::Track(i) => p.tracks[i]
@@ -1715,12 +1706,17 @@ pub fn channel_strip(
     match key {
         StripKey::Track(i) => {
             let t = &mut p.tracks[i];
-            if small_button(ui, g, m_r, id(ns, (key, "m")), "M", t.mute, MUTE_ON) {
-                t.mute = !t.mute;
-            }
-            if small_button(ui, g, s_r, id(ns, (key, "s")), "S", t.solo, SOLO_ON) {
-                t.solo = !t.solo;
-            }
+            // Pill M/S, matching the track header.
+            let pill = Rect::from_min_max(m_r.min, s_r.max);
+            g.rect_filled(pill, pill.height() / 2.0, Color32::from_rgb(0x2a, 0x2e, 0x3e));
+            g.rect_stroke(pill, pill.height() / 2.0, Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3e, 0x4e)), StrokeKind::Outside);
+            let m_resp = ui.interact(m_r, id(ns, (key, "m")), Sense::click());
+            let s_resp = ui.interact(s_r, id(ns, (key, "s")), Sense::click());
+            if m_resp.clicked() { t.mute = !t.mute; }
+            if s_resp.clicked() { t.solo = !t.solo; }
+            g.text(m_r.center(), Align2::CENTER_CENTER, "M", FontId::proportional(9.5), if t.mute { Color32::from_rgb(0x3e, 0xc8, 0xb8) } else { Color32::from_gray(0xb0) });
+            g.text(s_r.center(), Align2::CENTER_CENTER, "S", FontId::proportional(9.5), if t.solo { Color32::from_rgb(0xf2, 0xb8, 0x4b) } else { Color32::from_gray(0xb0) });
+            g.line_segment([pos2(pill.center().x, pill.top() + 2.0), pos2(pill.center().x, pill.bottom() - 2.0)], Stroke::new(1.0, Color32::from_gray(0x40)));
         }
         _ => {
             slot(g, m_r, "M", SLOT_GRAY, TEXT_DIM);

@@ -30,7 +30,7 @@ const INDENT_W: f32 = 14.0;
 const TOOLBAR_BG: Color32 = Color32::from_rgb(0x18, 0x18, 0x1c);
 const HEADER_BG: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x20);
 const HEADER_SEL: Color32 = Color32::from_rgb(0x28, 0x2a, 0x36);
-const LANE_BG: Color32 = Color32::from_rgb(0x12, 0x12, 0x16);
+const LANE_BG: Color32 = Color32::BLACK;
 const LANE_SEL: Color32 = Color32::from_rgb(0x1a, 0x1b, 0x22);
 /// The band over a track stack's tracks in its parent's lane: purple-grey.
 const STACK_BAND: Color32 = Color32::from_rgb(0x5d, 0x52, 0x6e);
@@ -3338,14 +3338,17 @@ fn header(
     i: usize,
     hdr: Rect,
     state: HeaderState,
+    picked: &mut Option<CtxAction>,
+    stackable: bool,
 ) -> egui::Response {
     let HeaderState {
         peaks,
         silenced,
-        picked,
+        picked: row_picked,
     } = state;
-    let selected = p.selected_track == i || picked;
-    // Track > Configure Track Header: the parts the user hid are not drawn (their space stays).
+    let _ = row_picked;
+    let selected = p.selected_track == i || row_picked;
+    let track_color = p.tracks[i].color;
     let (show_number, show_icon, show_name, show_buttons, show_volume, show_pan) = (
         !p.header_hidden.contains(&HeaderPart::Number),
         !p.header_hidden.contains(&HeaderPart::Icon),
@@ -3354,171 +3357,211 @@ fn header(
         !p.header_hidden.contains(&HeaderPart::Volume),
         !p.header_hidden.contains(&HeaderPart::Pan),
     );
-    g.rect_filled(hdr, 0.0, if selected { HEADER_SEL } else { HEADER_BG });
-    g.line_segment(
-        [hdr.left_bottom(), hdr.right_bottom()],
-        Stroke::new(1.0, Color32::from_gray(0x2a)),
+    let card_rect = hdr.shrink(2.0);
+    let top_c = Color32::from_rgb(0x1e, 0x22, 0x30);
+    let bot_c = Color32::from_rgb(0x14, 0x17, 0x22);
+    for y in 0..(card_rect.height() as i32) {
+        let t = y as f32 / card_rect.height().max(1.0);
+        let c = Color32::from_rgb(
+            (top_c.r() as f32 * (1.0 - t) + bot_c.r() as f32 * t) as u8,
+            (top_c.g() as f32 * (1.0 - t) + bot_c.g() as f32 * t) as u8,
+            (top_c.b() as f32 * (1.0 - t) + bot_c.b() as f32 * t) as u8,
+        );
+        g.rect_filled(
+            Rect::from_min_size(pos2(card_rect.left(), card_rect.top() + y as f32), vec2(card_rect.width(), 1.0)),
+            0.0,
+            c,
+        );
+    }
+    g.rect_stroke(card_rect, 8.0, Stroke::new(1.0, Color32::from_rgb(0x2a, 0x2e, 0x3e)), StrokeKind::Outside);
+    let bar_w = 4.0;
+    g.rect_filled(
+        Rect::from_min_max(
+            pos2(card_rect.right() - bar_w, card_rect.top() + 6.0),
+            pos2(card_rect.right(), card_rect.bottom() - 6.0),
+        ),
+        2.0,
+        track_color,
     );
-    let num = Rect::from_min_size(hdr.min, vec2(NUM_W, hdr.height()));
+
+    let resp = ui.interact(hdr, id(("hdr", i)), Sense::click());
+
+    let h = hdr.height();
+    let compact = h < 52.0;
+    let indent = f32::from(p.tracks[i].indent) * INDENT_W;
+    let content_left = card_rect.left() + 8.0 + indent;
+    let folder = p.tracks[i].is_stack_parent();
+
+    let row1_y = card_rect.top() + 8.0;
+    let icon_size = 24.0f32.min(h * 0.32).max(16.0);
+    if show_icon {
+        let icon_rect = Rect::from_min_size(pos2(content_left, row1_y), vec2(icon_size, icon_size));
+        draw_icon(g, icon_rect, track_icon(&p.tracks[i]));
+    }
+    let name_x = content_left + icon_size + 6.0;
     if show_number {
         g.text(
-            num.center(),
-            Align2::CENTER_CENTER,
-            (i + 1).to_string(),
+            pos2(name_x, row1_y + icon_size / 2.0),
+            Align2::LEFT_CENTER,
+            format!("{:02}", i + 1),
             FontId::proportional(12.0),
             TEXT_DIM,
         );
     }
-    // The click that selects the track is handled by the caller, which knows the modifier keys.
-    let resp = ui.interact(hdr, id(("hdr", i)), Sense::click());
-
-    let h = hdr.height();
-    let icon_size = (h - 14.0).clamp(22.0, 40.0);
-    let indent = f32::from(p.tracks[i].indent) * INDENT_W;
-    // A track stack's parent: the arrow folds its tracks, and its level and mute reach them.
-    let folder = p.tracks[i].is_stack_parent();
-    let content_x = hdr.left() + NUM_W + 6.0 + indent;
-    if folder {
-        // Fold arrow: click to hide or show the tracks inside.
-        let arrow = Rect::from_center_size(pos2(content_x + 5.0, hdr.center().y), vec2(14.0, 20.0));
-        if ui
-            .interact(arrow, id(("fold", i)), Sense::click())
-            .clicked()
-        {
-            p.tracks[i].folded = !p.tracks[i].folded;
-        }
-        disclosure_triangle(g, arrow.center(), !p.tracks[i].folded, TEXT_DIM);
-    }
-    if p.tracks[i].indent > 0 {
-        // The tracks inside a stack are marked with a thin bar at the left of their block.
-        let x = hdr.left() + NUM_W + 6.0 + f32::from(p.tracks[i].indent - 1) * INDENT_W + 5.0;
-        g.line_segment(
-            [pos2(x, hdr.top()), pos2(x, hdr.bottom())],
-            Stroke::new(1.0, STACK_COLOR),
-        );
-    }
-    let icon = Rect::from_min_size(
-        pos2(
-            content_x + if folder { 14.0 } else { 0.0 },
-            hdr.center().y - icon_size / 2.0,
-        ),
-        vec2(icon_size, icon_size),
-    );
-    if show_icon {
-        draw_icon(g, icon, track_icon(&p.tracks[i]));
-    }
-
-    let name_x = icon.right() + 10.0;
-    let compact = h < 46.0;
-    let name_y = if compact {
-        hdr.center().y
-    } else {
-        hdr.center().y - 9.0
-    };
-    let name_w = hdr.right() - 122.0 - name_x;
-    let name_galley = g.layout_no_wrap(p.tracks[i].name.clone(), FontId::proportional(13.0), TEXT);
-    let clip = g.with_clip_rect(
-        Rect::from_min_size(pos2(name_x, hdr.top()), vec2(name_w.max(20.0), h))
-            .intersect(g.clip_rect()),
-    );
+    let num_w = if show_number { 22.0 } else { 0.0 };
     if show_name {
-        clip.galley(
-            pos2(name_x, name_y - name_galley.size().y / 2.0),
+        let name_galley = g.layout_no_wrap(p.tracks[i].name.clone(), FontId::proportional(13.0), Color32::WHITE);
+        // bold via larger? keep
+        g.galley(
+            pos2(name_x + num_w, row1_y + icon_size / 2.0 - name_galley.size().y / 2.0),
             name_galley,
-            TEXT,
+            Color32::WHITE,
         );
     }
 
-    // A folder only has M and S, which act on everything inside it, and no volume or pan.
-    if folder {
-        if !compact && show_buttons {
-            folder_buttons(ui, g, p, i, name_x, hdr.center().y + 3.0, selected);
-        }
-        // A stack's level scales the tracks inside it; a Summing Stack is a strip, so it has a
-        // pan knob too. A folder track has no pan.
-        if show_volume {
-            volume_slider(ui, g, &mut p.tracks[i], i, hdr, peaks, silenced);
-        }
-        if show_pan && p.tracks[i].kind == TrackKind::Aux {
-            pan_knob(ui, g, &mut p.tracks[i], i, hdr);
-        }
-        return resp;
+    let right_x = card_rect.right() - bar_w - 8.0;
+    let chev_size = 20.0;
+    let chev_rect = Rect::from_center_size(pos2(right_x - chev_size / 2.0, row1_y + icon_size / 2.0), vec2(chev_size, chev_size));
+    let chev_resp = ui.interact(chev_rect, id(("chev", i)), Sense::click());
+    if chev_resp.clicked() && folder {
+        p.tracks[i].folded = !p.tracks[i].folded;
+    }
+    let cc = chev_rect.center();
+    g.add(Shape::line(
+        vec![cc + vec2(-4.0, -2.0), cc + vec2(0.0, 2.0), cc + vec2(4.0, -2.0)],
+        stroke(Color32::WHITE),
+    ));
+
+    let dots_rect = Rect::from_center_size(pos2(chev_rect.left() - 12.0, row1_y + icon_size / 2.0), vec2(18.0, 18.0));
+    let dots_resp = ui.interact(dots_rect, id(("dots", i)), Sense::click());
+    for k in 0..3 {
+        g.circle_filled(pos2(dots_rect.center().x, dots_rect.center().y - 5.0 + k as f32 * 5.0), 1.4, Color32::WHITE);
     }
 
-    // M S R (I) buttons under the name (compact tracks: hidden, like Logic at small heights).
-    let audio = p.tracks[i].kind == TrackKind::Audio;
+    let pill_w = 38.0;
+    let pill_h = 16.0;
+    let pill_rect = Rect::from_center_size(pos2(dots_rect.left() - pill_w / 2.0 - 4.0, row1_y + icon_size / 2.0), vec2(pill_w, pill_h));
+    g.rect_filled(pill_rect, pill_h / 2.0, Color32::from_rgb(0x2a, 0x2e, 0x3e));
+    g.rect_stroke(pill_rect, pill_h / 2.0, Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3e, 0x4e)), StrokeKind::Outside);
+    let half = pill_rect.width() / 2.0;
+    let m_rect = Rect::from_min_size(pill_rect.min, vec2(half, pill_h));
+    let s_rect = Rect::from_min_size(pos2(pill_rect.left() + half, pill_rect.top()), vec2(half, pill_h));
     let t = &mut p.tracks[i];
+    let m_resp = ui.interact(m_rect, id(("mpill", i)), Sense::click());
+    let s_resp = ui.interact(s_rect, id(("spill", i)), Sense::click());
+    if m_resp.clicked() { t.mute = !t.mute; }
+    if s_resp.clicked() { t.solo = !t.solo; }
+    g.text(m_rect.center(), Align2::CENTER_CENTER, "M", FontId::proportional(9.5), if t.mute { Color32::from_rgb(0x3e, 0xc8, 0xb8) } else { Color32::from_gray(0xb0) });
+    g.text(s_rect.center(), Align2::CENTER_CENTER, "S", FontId::proportional(9.5), if t.solo { Color32::from_rgb(0xf2, 0xb8, 0x4b) } else { Color32::from_gray(0xb0) });
+    g.line_segment([pos2(pill_rect.center().x, pill_rect.top() + 2.0), pos2(pill_rect.center().x, pill_rect.bottom() - 2.0)], Stroke::new(1.0, Color32::from_gray(0x40)));
+
+    let info = TrackInfo {
+        i,
+        folder,
+        stackable,
+        mute: p.tracks[i].mute,
+        solo: p.tracks[i].solo,
+        custom_height: p.tracks[i].height != 1.0,
+        last: p.tracks.len() == 1,
+        groove: p.tracks[i].params.groove,
+        follow_groove: None,
+    };
+    egui::Popup::menu(&dots_resp).show(|ui| {
+        ui.set_min_width(190.0);
+        track_items(ui, &info, picked);
+    });
+
     if !compact && show_buttons {
-        let by = hdr.center().y + 3.0;
-        let mut bx = name_x;
-        let size = vec2(18.0, 15.0);
-        if header_button(
-            ui,
-            g,
-            Rect::from_min_size(pos2(bx, by), size),
-            (i, "m"),
-            "M",
-            t.mute,
-            MUTE_ON,
-            selected,
-        ) {
-            t.mute = !t.mute;
+        let fx_y = row1_y + icon_size + 6.0;
+        let fx_rect = Rect::from_min_size(pos2(content_left, fx_y), vec2(44.0, 16.0));
+        let fx_resp = ui.interact(fx_rect, id(("fx", i)), Sense::click());
+        if fx_resp.hovered() {
+            g.rect_filled(fx_rect, 8.0, Color32::from_white_alpha(16));
         }
-        bx += 21.0;
-        if header_button(
-            ui,
-            g,
-            Rect::from_min_size(pos2(bx, by), size),
-            (i, "s"),
-            "S",
-            t.solo,
-            SOLO_ON,
-            selected,
-        ) {
-            t.solo = !t.solo;
+        g.rect_filled(fx_rect, 8.0, Color32::from_rgb(0x2a, 0x2e, 0x3e));
+        g.rect_stroke(fx_rect, 8.0, Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3e, 0x4e)), StrokeKind::Outside);
+        g.text(fx_rect.center(), Align2::CENTER_CENTER, "+FX", FontId::proportional(10.0), Color32::from_gray(0xd0));
+        if fx_resp.clicked() {
+            p.selected_track = i;
         }
-        bx += 21.0;
-        // Aux and Folder tracks hold no regions, so there is nothing to record into.
-        if t.kind.has_regions()
-            && header_button(
-                ui,
-                g,
-                Rect::from_min_size(pos2(bx, by), size),
-                (i, "r"),
-                "R",
-                t.rec,
-                REC_ON,
-                selected,
-            )
-        {
-            t.rec = !t.rec;
+    }
+
+    let row3_y = if compact { card_rect.center().y + 8.0 } else { card_rect.bottom() - 14.0 };
+    // Keep the fader rail out of the +FX button's zone: when +FX is shown it sits on the
+    // left, so the fader starts to its right and cannot paint over it.
+    let fx_shown = !compact && show_buttons;
+    let sl_left = if fx_shown { content_left + 50.0 } else { content_left };
+    if show_volume {
+        let sl = Rect::from_min_size(pos2(sl_left, row3_y - 6.0), vec2(card_rect.right() - bar_w - sl_left - 34.0, 12.0));
+        let travel = (sl.left() + 6.0, sl.right() - 6.0);
+        let resp_sl = ui.interact(sl.expand2(vec2(4.0, 6.0)), id(("vol", i)), Sense::click_and_drag());
+        let t = &mut p.tracks[i];
+        if let Some(pt) = resp_sl.interact_pointer_pos() {
+            let f = (pt.x - travel.0) / (travel.1 - travel.0);
+            t.volume_db = slider_to_db(f.clamp(0.0, 1.0));
         }
-        if audio {
-            bx += 21.0;
-            if header_button(
-                ui,
-                g,
-                Rect::from_min_size(pos2(bx, by), size),
-                (i, "i"),
-                "I",
-                t.monitor,
-                MON_ON,
-                selected,
-            ) {
-                t.monitor = !t.monitor;
+        if resp_sl.double_clicked() {
+            t.volume_db = 0.0;
+        }
+        let fill_x = travel.0 + (travel.1 - travel.0) * db_to_slider(t.volume_db);
+        g.rect_filled(Rect::from_min_max(pos2(sl.left(), sl.center().y - 1.0), pos2(sl.right(), sl.center().y + 1.0)), 1.0, Color32::WHITE);
+        g.rect_filled(
+            Rect::from_min_max(pos2(sl.left(), sl.center().y - 1.0), pos2(fill_x, sl.center().y + 1.0)),
+            1.0,
+            track_color,
+        );
+        let silent = t.mute || silenced;
+        let peaks = peaks;
+        for (k, peak) in [peaks.0, peaks.1].into_iter().enumerate() {
+            let db = crate::mixer::lin_to_db(peak);
+            if db <= -60.0 { continue; }
+            let y = sl.center().y - 2.0 + k as f32 * 2.5;
+            let x0 = sl.left() + 2.0;
+            let x_at = |db: f32| x0 + (sl.right() - 2.0 - x0) * db_to_slider(db);
+            let mut from = -60.0f32;
+            for edge in [-6.0f32, 0.0, 6.0] {
+                let to = db.min(edge);
+                if to > from {
+                    let r = Rect::from_min_max(pos2(x_at(from), y), pos2(x_at(to), y + 1.5));
+                    let color = if silent { Color32::from_gray(0x70) } else { crate::mixer::meter_colour(to - 0.01) };
+                    g.rect_filled(r, 1.0, color);
+                }
+                from = edge;
             }
         }
-    }
-
-    if show_volume {
-        volume_slider(ui, g, t, i, hdr, peaks, silenced);
+        let knob = pos2(fill_x, sl.center().y);
+        g.circle_filled(pos2(knob.x + 1.0, knob.y + 1.0), 7.0, Color32::from_black_alpha(80));
+        g.circle_filled(knob, 7.0, Color32::from_gray(0xf0));
+        g.circle_stroke(knob, 7.0, Stroke::new(1.0, Color32::from_gray(0x90)));
+        g.circle_filled(pos2(knob.x - 2.0, knob.y - 2.0), 2.0, Color32::from_white_alpha(180));
     }
     if show_pan {
-        pan_knob(ui, g, t, i, hdr);
+        let kc = pos2(card_rect.right() - bar_w - 18.0, row3_y);
+        let kresp = ui.interact(Rect::from_center_size(kc, vec2(20.0, 20.0)), id(("pan", i)), Sense::click_and_drag());
+        let t = &mut p.tracks[i];
+        if kresp.dragged() {
+            t.pan = (t.pan - kresp.drag_delta().y * 0.01).clamp(-1.0, 1.0);
+        }
+        if kresp.double_clicked() {
+            t.pan = 0.0;
+        }
+        g.circle_filled(kc, 6.0, Color32::from_gray(0xf0));
+        g.circle_stroke(kc, 6.0, Stroke::new(1.0, Color32::from_gray(0x90)));
+        for k in 0..8 {
+            let ang = k as f32 * std::f32::consts::TAU / 8.0;
+            let pt = kc + vec2(ang.cos(), ang.sin()) * 8.0;
+            g.circle_filled(pt, 0.8, Color32::from_gray(0x80));
+        }
+        let ang = t.pan * std::f32::consts::PI * 0.75;
+        let notch = kc + vec2(ang.sin(), -ang.cos()) * 4.0;
+        g.line_segment([kc, notch], Stroke::new(1.5, Color32::from_gray(0x30)));
+        g.text(pos2(kc.x - 11.0, kc.y), Align2::RIGHT_CENTER, "L", FontId::proportional(9.0), Color32::from_gray(0x80));
+        g.text(pos2(kc.x + 11.0, kc.y), Align2::LEFT_CENTER, "R", FontId::proportional(9.0), Color32::from_gray(0x80));
     }
+
+    let _ = selected;
     resp
 }
-
 // ------------------------------------------------------------------ main view
 
 /// Height of the Master strip (Track > Show Master Track).
@@ -3564,6 +3607,8 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
         .collect();
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
+    // Empty area of the tracks view is black, not the default grey-blue.
+    ui.painter_at(full).rect_filled(full, 0.0, Color32::BLACK);
     // Track > Show Master Track: a strip along the bottom, outside the scrolling tracks.
     let master_h = if p.show_master_track {
         MASTER_STRIP_H
@@ -4499,7 +4544,8 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
             silenced,
             picked: v.track_extra.contains(&i),
         };
-        let resp = header(ui, &gh, p, i, hdr, state);
+        let stackable = v.selected_tracks(p).len() >= 2;
+        let resp = header(ui, &gh, p, i, hdr, state, &mut picked, stackable);
         // Shift and Command keep the other selected tracks; a right-click on an unselected
         // track selects it alone, as Logic does.
         if resp.clicked() && !crate::widgets::context_click(&resp) {
@@ -4508,7 +4554,6 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
         } else if crate::widgets::context_click(&resp) && !v.track_selected(p, i) {
             v.click_track(p, i, false, false);
         }
-        let stackable = v.selected_tracks(p).len() >= 2;
         let t = &p.tracks[i];
         let info = TrackInfo {
             i,
