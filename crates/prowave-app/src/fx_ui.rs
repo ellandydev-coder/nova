@@ -122,7 +122,7 @@ pub fn show(ctx: &egui::Context, p: &mut Project, s: &mut UiState, meters: &Mete
             s.mixer.vst2_error = None;
             s.mixer.vst2_slot = Some((ti, slot));
         }
-        if !s.mixer.vst2_opened {
+        if !s.mixer.vst2_opened && (crate::vst2_host::shared(vst2_id).is_some() || crate::vst2_host::error(vst2_id).is_some()) {
             match crate::vst2_host::open_editor(vst2_id) {
                 Ok(()) => {
                     s.mixer.vst2_opened = true;

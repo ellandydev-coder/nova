@@ -35,6 +35,7 @@ struct Slot {
     /// The name the Mixer shows, kept for the life of the app (an `Insert` gives its name as
     /// `&'static str`, like the built-in effects).
     name: &'static str,
+    loading: u64,
     instance: Option<Instance>,
     /// The sample rate `instance` was loaded at.
     rate: f32,
@@ -61,6 +62,7 @@ pub enum Scan {
 #[derive(Default)]
 struct Rack {
     slots: Vec<Slot>,
+    dlls: Vec<PathBuf>,
     /// The installed plug-ins the menus list, sorted (see [`Rack::rebuild`]).
     catalog: Vec<PluginInfo>,
     /// The plug-in files the catalog is built from: the cache's, then each one as it is scanned.
@@ -208,6 +210,7 @@ pub fn add(info: &PluginInfo, saved: Option<Vec<u8>>) -> u32 {
     rack.slots.push(Slot {
         info: info.clone(),
         name: Box::leak(info.name.clone().into_boxed_str()),
+        loading: 0,
         instance: None,
         rate: 0.0,
         saved,
@@ -263,6 +266,12 @@ pub fn latency_samples(plugin: u32) -> usize {
 /// (and again, keeping its settings, when the sample rate changed). A plug-in that cannot be
 /// loaded gives an effect that passes the sound through.
 pub fn fx(plugin: u32, bypass: bool, sample_rate: f32) -> Fx {
+    #[cfg(all(windows, not(test)))]
+    let loaded = {
+        start_load(plugin, sample_rate);
+        instance(plugin).map(|i| i.processor())
+    };
+    #[cfg(any(not(windows), test))]
     let loaded = with_slot(plugin, |slot| {
         if slot.instance.is_none() || slot.rate != sample_rate {
             let state = match &slot.instance {
@@ -299,6 +308,55 @@ pub fn fx(plugin: u32, bypass: bool, sample_rate: f32) -> Fx {
         fx.set_plugin(Box::new(Hosted(processor)));
     }
     fx
+}
+
+// Only publish the latest request. A failed load stays dry until a rescan or rate change.
+#[cfg(windows)]
+fn start_load(plugin: u32, rate: f32) {
+    let Some((ticket, info, old, saved)) = with_slot(plugin, |slot| {
+        if slot.rate == rate && (slot.loading != 0 || slot.instance.is_some() || slot.error.is_some()) {
+            return None;
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        slot.loading = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slot.rate = rate;
+        slot.error = None;
+        Some((slot.loading, slot.info.clone(), slot.instance.take(), slot.saved.clone()))
+    }).flatten() else { return };
+    std::thread::spawn(move || {
+        let state = old.and_then(|i| i.save_state()).or(saved);
+        let result = load(&info, rate);
+        if let (Ok(i), Some(bytes)) = (&result, &state) {
+            i.load_state(bytes);
+        }
+        let mut rack = rack();
+        let generation = rack.generation;
+        let slot = &mut rack.slots[plugin as usize - 1];
+        if slot.loading != ticket {
+            return;
+        }
+        slot.checked = Some(generation);
+        slot.loading = 0;
+        slot.saved = state;
+        match result {
+            Ok(i) => {
+                slot.instance = Some(i);
+                rack.revision += 1;
+            }
+            Err(e) => slot.error = Some(e.to_string()),
+        }
+        rack.wake();
+    });
+}
+
+pub(crate) fn vst2_ready() {
+    let mut rack = rack();
+    rack.revision += 1;
+    rack.wake();
+}
+
+pub(crate) fn vst2_files() -> Vec<PathBuf> {
+    rack().dlls.clone()
 }
 
 /// Loads a plug-in in a process of its own, started from this program (`main` hands such a
@@ -378,6 +436,19 @@ pub fn idle() {
     }
     if due(&LAST_KEPT, KEEP_STATE_EVERY) {
         // Asked without the rack's lock held: the answer comes from another process.
+        if instances.is_empty() { return; }
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            if !BUSY.swap(true, Ordering::AcqRel) {
+                std::thread::spawn(move || { snapshot(instances); BUSY.store(false, Ordering::Release); });
+            }
+        }
+        #[cfg(not(windows))]
+        snapshot(instances);
+    }
+    fn snapshot(instances: Vec<(usize, Instance)>) {
         for (index, instance) in instances {
             if let Some(state) = instance.save_state() {
                 if let Some(slot) = rack().slots.get_mut(index) {
@@ -753,7 +824,20 @@ pub fn scan(again: bool) {
 /// cache is written at the end, without the files that are gone.
 #[cfg(not(test))]
 fn run_scan(again: bool) {
-    let found = on_disk_files();
+    let mut found = on_disk_files();
+    if cfg!(windows) {
+        let mut dlls = Vec::new();
+        let mut bundles = Vec::new();
+        for dir in crate::vst_prefs::load() {
+            crate::project_settings::collect_vsts(&dir, &mut dlls, &mut bundles);
+        }
+        rack().dlls = dlls;
+        for path in bundles {
+            if !found.iter().any(|f| f.path == path) {
+                found.push(Found { format: Format::Vst3, stamp: stamp(&path), path });
+            }
+        }
+    }
     let known = rack().files.clone();
     let plan = plan(&known, &found, again);
     // Audio Units come from the system's own list: no plug-in code runs.
@@ -813,6 +897,21 @@ mod tests {
             vendor: "Test\tVendor".to_string(),
             path: PathBuf::from("/plug-ins/test.clap"),
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn failed_background_load_keeps_state_and_does_not_restart() {
+        let id = add(&info("MissingAsync"), Some(vec![42]));
+        start_load(id, 48000.0);
+        for _ in 0..200 {
+            if error(id).is_some() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(error(id).is_some());
+        start_load(id, 48000.0);
+        assert_eq!(with_slot(id, |s| s.loading), Some(0));
+        assert_eq!(state(id), Some(vec![42]));
     }
 
     #[test]
@@ -913,6 +1012,7 @@ mod tests {
         Slot {
             info,
             name: "Test",
+            loading: 0,
             instance: None,
             rate: 0.0,
             saved: Some(vec![9]),

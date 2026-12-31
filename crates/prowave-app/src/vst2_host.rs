@@ -174,9 +174,6 @@ fn ensure_slot(id: u32) -> usize {
 
 pub fn add(path: &Path) -> u32 {
     let mut reg = REGISTRY.lock().unwrap();
-    if let Some(i) = reg.iter().position(|s| s.path == path) {
-        return (i + 1) as u32;
-    }
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -337,31 +334,36 @@ fn ensure_instance(id: u32, sample_rate: f32) {
     if id == 0 {
         return;
     }
-    log(&format!("ensure_instance id={id} sr={sample_rate}"));
     let mut reg = REGISTRY.lock().unwrap();
     let idx = (id as usize).saturating_sub(1);
     if idx >= reg.len() {
         return;
     }
     let slot = &mut reg[idx];
-    if slot.shared.is_some() && (slot.rate - sample_rate).abs() < 0.5 {
+    // The rate reserves this slot while the worker loads it, including failed attempts.
+    if slot.rate == sample_rate {
         return;
     }
-    // drop old
-    slot.shared = None;
+    slot.rate = sample_rate;
+    slot.error = None;
+    let old = slot.shared.take();
     let path = slot.path.clone();
-    match instantiate(&path, sample_rate) {
-        Ok(inst) => {
-            slot.shared = Some(Arc::new(Mutex::new(inst)));
-            slot.rate = sample_rate;
-            slot.error = None;
+    drop(reg);
+    std::thread::spawn(move || {
+        drop(old);
+        let result = instantiate(&path, sample_rate);
+        let mut reg = REGISTRY.lock().unwrap();
+        let slot = &mut reg[idx];
+        if slot.rate != sample_rate {
+            return;
         }
-        Err(e) => {
-            slot.shared = None;
-            slot.rate = sample_rate;
-            slot.error = Some(e);
+        match result {
+            Ok(inst) => slot.shared = Some(Arc::new(Mutex::new(inst))),
+            Err(e) => slot.error = Some(e),
         }
-    }
+        drop(reg);
+        crate::hosted_plugins::vst2_ready();
+    });
 }
 
 pub fn shared(id: u32) -> Option<Arc<Mutex<Vst2Instance>>> {
@@ -380,7 +382,6 @@ pub fn error(id: u32) -> Option<String> {
 }
 
 pub fn fx(id: u32, bypass: bool, sample_rate: f32) -> Fx {
-    log(&format!("fx called id={id} sr={sample_rate}"));
     ensure_instance(id, sample_rate);
     let mut fx = Fx::new(FxKind::Plugin, [0.0; prowave_engine::MAX_FX_PARAMS], bypass, sample_rate);
     if let Some(sh) = shared(id) {
@@ -547,13 +548,13 @@ impl prowave_engine::plugin::BlockEffect for Vst2BlockEffect {
         out_l: &mut [f32],
         out_r: &mut [f32],
     ) {
-        let n = in_l.len().min(out_l.len()).min(out_r.len());
+        let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
         if n == 0 {
             return;
         }
         out_l[..n].copy_from_slice(&in_l[..n]);
         out_r[..n].copy_from_slice(&in_r[..n]);
-        let Ok(mut inst) = self.shared.lock() else {
+        let Ok(mut inst) = self.shared.try_lock() else {
             return;
         };
         let effect = inst.effect;
@@ -561,11 +562,20 @@ impl prowave_engine::plugin::BlockEffect for Vst2BlockEffect {
             return;
         }
         // Mutable buffers so we never write through the input slices.
-        let mut in_l_buf = in_l[..n].to_vec();
-        let mut in_r_buf = in_r[..n].to_vec();
-        let mut out_l_buf = out_l[..n].to_vec();
-        let mut out_r_buf = out_r[..n].to_vec();
+        if n > 128 {
+            return;
+        }
+        let mut in_l_buf = [0.0; 128];
+        let mut in_r_buf = [0.0; 128];
+        in_l_buf[..n].copy_from_slice(&in_l[..n]);
+        in_r_buf[..n].copy_from_slice(&in_r[..n]);
+        let mut out_l_buf = [0.0; 128];
+        let mut out_r_buf = [0.0; 128];
+        // SAFETY: the instance is locked and the buffers cover the negotiated stereo block.
         unsafe {
+            if (*effect).num_inputs > 2 || (*effect).num_outputs > 2 {
+                return;
+            }
             let mut in_ptrs = [in_l_buf.as_mut_ptr(), in_r_buf.as_mut_ptr()];
             let mut out_ptrs = [out_l_buf.as_mut_ptr(), out_r_buf.as_mut_ptr()];
             let call = || {
@@ -603,4 +613,20 @@ impl prowave_engine::plugin::BlockEffect for Vst2BlockEffect {
 #[allow(dead_code)]
 fn _ensure_slot_unused() {
     let _ = ensure_slot(0);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn missing_vst2_keeps_audio_flowing_and_reports_failure() {
+    let id = add(Path::new("missing-prowave-test.dll"));
+    let mut effect = fx(id, false, 48000.0);
+    for _ in 0..200 {
+        if error(id).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(error(id).is_some());
+    let last = (0..=prowave_engine::PLUGIN_BLOCK).map(|_| effect.process(0.5, -0.5)).last();
+    assert_eq!(last, Some((0.5, -0.5)));
 }

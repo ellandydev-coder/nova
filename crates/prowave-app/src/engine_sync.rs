@@ -216,38 +216,11 @@ fn chain_of(inserts: &[Insert], sample_rate: f32) -> Box<Chain> {
         inserts
             .iter()
             .map(|i| {
-                // VST plugins are disabled in this build; treat any VST insert as passthrough.
-                if i.vst2_id != 0 || i.vst3_id.is_some() {
+                if i.vst3_id.is_some() || (!cfg!(windows) && i.vst2_id != 0) {
                     return Fx::new(prowave_engine::FxKind::Plugin, [0.0; prowave_engine::MAX_FX_PARAMS], i.bypass, sample_rate);
                 }
                 if i.vst2_id != 0 {
                     crate::vst2_host::fx(i.vst2_id, i.bypass, sample_rate)
-                } else if let Some(class_id) = i.vst3_id {
-                    let hex: String = class_id.iter().map(|b| format!("{b:02X}")).collect();
-                    let id = format!("vst3:{hex}");
-                    let mut fx = Fx::new(prowave_engine::FxKind::Plugin, [0.0; prowave_engine::MAX_FX_PARAMS], i.bypass, sample_rate);
-                    let inst_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nova_vst3_host::instantiate(&id)));
-                    match inst_result {
-                        Ok(Ok(mut plugin)) => {
-                            let prep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                plugin.prepare(sample_rate, prowave_engine::plugin::PLUGIN_BLOCK, 2);
-                            }));
-                            if prep.is_ok() {
-                                let rst = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    plugin.reset();
-                                }));
-                                if rst.is_ok() {
-                                    fx.set_plugin(Box::new(NovaVst {
-                                        id: id.clone(),
-                                        plugin: Some(plugin),
-                                        failed: false,
-                                    }));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    fx
                 } else if i.hosted != 0 {
                     crate::hosted_plugins::fx(i.hosted, i.bypass, sample_rate)
                 } else {
@@ -270,12 +243,14 @@ fn chain_of(inserts: &[Insert], sample_rate: f32) -> Box<Chain> {
 /// Adapter that lets a `nova-vst3-host` plug-in run in the engine as a [`BlockEffect`].
 /// The plug-in is instantiated lazily on the audio thread, so a plug-in that is not
 /// thread-safe across the main/audio boundary does not crash the host.
+#[cfg(any())]
 struct NovaVst {
     id: String,
     plugin: Option<Box<dyn nova_dsp::Plugin>>,
     failed: bool,
 }
 
+#[cfg(any())]
 impl prowave_engine::plugin::BlockEffect for NovaVst {
     fn set_param(&mut self, _index: usize, _norm: f32) {}
 
@@ -864,6 +839,19 @@ impl EngineSync {
 
     /// Call once per frame: push UI-side changes to the engine, then pull the playhead back.
     pub fn sync(&mut self, p: &mut Project) {
+        // Older direct VST3 inserts must share the sandbox instance with their editor.
+        #[cfg(windows)]
+        for insert in p.tracks.iter_mut().flat_map(|t| &mut t.inserts).chain(&mut p.master_inserts) {
+            if let Some(id) = insert.vst3_id {
+                let hex: String = id.iter().map(|b| format!("{b:02X}")).collect();
+                if let Some(info) = crate::hosted_plugins::catalog().iter().find(|i| {
+                    i.format == crate::hosted_plugins::Format::Vst3 && i.id.eq_ignore_ascii_case(&hex)
+                }) {
+                    insert.hosted = crate::hosted_plugins::add(info, None);
+                    insert.vst3_id = None;
+                }
+            }
+        }
         let counted = !self.playing && p.playing && p.recording && p.count_in;
         let seek_done = self.push(p);
         if counted {
@@ -1173,9 +1161,8 @@ impl EngineSync {
                 .get(i)
                 .filter(|_| i < MAX_TRACKS)
                 .map_or(&[], |t| &t.inserts);
-            let has_vst = want.iter().any(|x| x.vst3_id.is_some() || x.vst2_id != 0);
-            let rebuild = (relinked && want.iter().any(|x| x.hosted != 0))
-                || (sr_changed && has_vst);
+            let has_vst = want.iter().any(|x| x.hosted != 0 || x.vst2_id != 0);
+            let rebuild = (relinked || sr_changed) && has_vst;
             let same_kinds = !rebuild
                 && self.fx[i].len() == want.len()
                 && self.fx[i]
@@ -1274,8 +1261,8 @@ impl EngineSync {
     /// settings. Returns false when the engine's queue was full.
     fn sync_master_fx(&mut self, p: &Project, sr: f32, relinked: bool, sr_changed: bool) -> bool {
         let want = &p.master_inserts;
-        let has_vst = want.iter().any(|x| x.vst3_id.is_some() || x.vst2_id != 0);
-        let rebuild = (relinked && want.iter().any(|x| x.hosted != 0)) || (sr_changed && has_vst);
+        let has_vst = want.iter().any(|x| x.hosted != 0 || x.vst2_id != 0);
+        let rebuild = (relinked || sr_changed) && has_vst;
         let same_kinds = !rebuild
             && self.master_fx.len() == want.len()
             && self

@@ -2581,7 +2581,7 @@ pub fn run_desktop() -> eframe::Result {
                 project,
                 ui: UiState {
                     audio_prefs: prefs,
-                    vst_folders: Vec::new(),
+                    vst_folders: if cfg!(windows) { vst_prefs::load() } else { Vec::new() },
                     home_screen: !(shots_dir.is_some() || shot_out.is_some() || bench_out.is_some()),
                     ..UiState::new()
                 },

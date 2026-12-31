@@ -50,6 +50,7 @@ pub fn get_vst3_plugins() -> &'static [nova_vst3_host::Vst3Descriptor] {
 
 /// The cached list of scanned CLAP plugins on the system.
 pub fn get_clap_plugins() -> &'static [nova_clap_host::ClapDescriptor] {
+    if cfg!(windows) { return &[]; }
     CLAP_CACHE.get_or_init(nova_clap_host::scan)
 }
 

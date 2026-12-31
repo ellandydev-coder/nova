@@ -4856,9 +4856,8 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
         let height = 320.0_f32;
         let pos = pos2(screen.right() - width - 20.0, screen.top() + 60.0);
         let mut panel_rect = Rect::NOTHING;
-        // VST plugins are disabled in this build; only internal effects are shown.
-        let vst3_list: Vec<nova_vst3_host::Vst3Descriptor> = Vec::new();
-        let vst2_list: Vec<std::path::PathBuf> = Vec::new();
+        let vst3_list = if cfg!(windows) { crate::hosted_plugins::catalog() } else { Vec::new() };
+        let vst2_list = crate::hosted_plugins::vst2_files();
         let _ = s;
         let query = s.fx_search.trim().to_lowercase();
         egui::Area::new(egui::Id::new("fx_panel_area"))
@@ -4906,7 +4905,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
                                     }
                                 }
                                 // VST3 plugins.
-                                for plug in &vst3_list {
+                                for plug in vst3_list.iter().filter(|p| p.format == crate::hosted_plugins::Format::Vst3) {
                                     if !query.is_empty()
                                         && !plug.name.to_lowercase().contains(&query)
                                         && !plug.vendor.to_lowercase().contains(&query)
@@ -4915,19 +4914,10 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
                                     }
                                     let label = format!("{} [VST3]", plug.name);
                                     if ui.button(label).clicked() {
-                                        if let Some(id) =
-                                            nova_vst3_host::parse_id(&plug.id)
-                                        {
-                                            if let Some(t) =
-                                                p.tracks.get_mut(p.selected_track)
-                                            {
-                                                if t.inserts.len()
-                                                    < prowave_engine::MAX_INSERTS
-                                                {
-                                                    t.inserts.push(
-                                                        crate::model::Insert::new_vst3(id),
-                                                    );
-                                                }
+                                        if let Some(t) = p.tracks.get_mut(p.selected_track) {
+                                            if t.inserts.len() < prowave_engine::MAX_INSERTS {
+                                                let id = crate::hosted_plugins::add(plug, None);
+                                                t.inserts.push(crate::model::Insert::new_hosted(id));
                                             }
                                         }
                                         s.fx_panel_open = false;

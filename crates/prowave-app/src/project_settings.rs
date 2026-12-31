@@ -374,9 +374,10 @@ fn row_label(ui: &mut egui::Ui, text: &str) {
 }
 
 fn vst(ui: &mut egui::Ui, s: &mut crate::UiState) {
-    ui.label(tr("VST plug-ins are disabled in this build."));
-    return;
-    let _ = (ui, s);
+    if !cfg!(windows) {
+        ui.label(tr("VST plug-ins are disabled in this build."));
+        return;
+    }
     ui.label(tr("VST plug-in folders"));
     let mut remove: Option<usize> = None;
     for (idx, folder) in s.vst_folders.clone().iter().enumerate() {
@@ -401,12 +402,10 @@ fn vst(ui: &mut egui::Ui, s: &mut crate::UiState) {
     }
     ui.separator();
     if ui.button(tr("Scan Plug-ins")).clicked() {
-        s.vst_plugins = nova_vst3_host::scan_paths(&s.vst_folders);
-        s.vst2_plugins.clear();
-        for folder in &s.vst_folders {
-            collect_dlls(folder, &mut s.vst2_plugins);
-        }
+        crate::hosted_plugins::scan(true);
     }
+    let plugins = crate::hosted_plugins::catalog();
+    let dlls = crate::hosted_plugins::vst2_files();
     ui.horizontal(|ui| {
         ui.label(tr("Search"));
         ui.add(egui::TextEdit::singleline(&mut s.vst_search).desired_width(200.0));
@@ -416,13 +415,13 @@ fn vst(ui: &mut egui::Ui, s: &mut crate::UiState) {
     egui::ScrollArea::vertical()
         .max_height(260.0)
         .show(ui, |ui| {
-            for plug in &s.vst_plugins {
+            for plug in plugins.iter().filter(|p| p.format == crate::hosted_plugins::Format::Vst3) {
                 if !query.is_empty() && !plug.name.to_lowercase().contains(&query) {
                     continue;
                 }
                 ui.label(format!("[VST3] {} — {}", plug.name, plug.path.display()));
             }
-            for path in &s.vst2_plugins {
+            for path in &dlls {
                 let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
                 if !query.is_empty() && !name.to_lowercase().contains(&query) {
                     continue;
@@ -430,24 +429,22 @@ fn vst(ui: &mut egui::Ui, s: &mut crate::UiState) {
                 ui.label(format!("[VST2] {} — {}", name, path.display()));
             }
         });
-    if s.vst_plugins.is_empty() {
+    if plugins.is_empty() && dlls.is_empty() {
         ui.weak(tr("No plug-ins scanned yet."));
     }
 }
 
-fn collect_dlls(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+pub(crate) fn collect_vsts(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, bundles: &mut Vec<std::path::PathBuf>) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten().take(10000) {
             let path = entry.path();
-            if path.is_dir() {
-                if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("vst3"))
-                {
-                    continue;
-                }
-                collect_dlls(&path, out);
+            if path.is_symlink() {
+                continue;
+            }
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vst3")) {
+                bundles.push(path);
+            } else if path.is_dir() {
+                collect_vsts(&path, out, bundles);
             } else if path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -543,7 +540,7 @@ mod tests {
         s.audio_prefs = AudioPrefs {
             device: Some("desk".into()),
             buffer: Some(128),
-            slipstream: false,
+            ..AudioPrefs::default()
         };
         s.audio_devices = vec![
             OutputDevice {
