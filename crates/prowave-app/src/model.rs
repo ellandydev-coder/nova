@@ -234,6 +234,7 @@ pub const MAX_SENDS: usize = prowave_engine::MAX_SENDS;
 pub struct Insert {
     pub kind: prowave_engine::FxKind,
     pub vst3_id: Option<[u8; 16]>,
+    pub vst2_id: u32,
     pub clap_id: Option<[u8; 64]>,
     pub bypass: bool,
     pub params: [f32; prowave_engine::MAX_FX_PARAMS],
@@ -253,6 +254,7 @@ impl Insert {
         Self {
             kind,
             vst3_id: None,
+            vst2_id: 0,
             clap_id: None,
             bypass: false,
             params: kind.defaults(),
@@ -267,6 +269,7 @@ impl Insert {
         Self {
             kind: prowave_engine::FxKind::Plugin,
             vst3_id: None,
+            vst2_id: 0,
             clap_id: None,
             bypass: false,
             params: crate::plugins::default_params(plugin),
@@ -288,8 +291,24 @@ impl Insert {
     /// A new VST3 effect instance by its 16-byte class ID.
     pub fn new_vst3(class_id: [u8; 16]) -> Self {
         Self {
-            kind: prowave_engine::FxKind::ChannelEq,
+            kind: prowave_engine::FxKind::Plugin,
             vst3_id: Some(class_id),
+            vst2_id: 0,
+            clap_id: None,
+            bypass: false,
+            params: [0.0; prowave_engine::MAX_FX_PARAMS],
+            ir_file: None,
+            plugin: None,
+            hosted: 0,
+        }
+    }
+
+    /// A new VST2 effect instance by its registry id.
+    pub fn new_vst2(vst2_id: u32) -> Self {
+        Self {
+            kind: prowave_engine::FxKind::Plugin,
+            vst3_id: None,
+            vst2_id,
             clap_id: None,
             bypass: false,
             params: [0.0; prowave_engine::MAX_FX_PARAMS],
@@ -308,6 +327,7 @@ impl Insert {
         Self {
             kind: prowave_engine::FxKind::ChannelEq,
             vst3_id: None,
+            vst2_id: 0,
             clap_id: Some(id),
             bypass: false,
             params: [0.0; prowave_engine::MAX_FX_PARAMS],
@@ -332,6 +352,8 @@ impl Insert {
                 return name;
             }
             "VST3 Plugin"
+        } else if self.vst2_id != 0 {
+            return crate::vst2_host::name(self.vst2_id);
         } else if let Some(clap_id) = self.clap_plugin_id() {
             if let Some(name) = crate::plugin_picker::find_clap_name(clap_id) {
                 return name;

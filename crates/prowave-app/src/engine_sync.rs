@@ -91,6 +91,8 @@ pub struct EngineSync {
     /// The plug-in revision the chains were last built for (see `plugins::revision`): when a
     /// missing plug-in is installed again, the strips that use hosted plug-ins are rebuilt.
     plugin_rev: u64,
+    /// Sample rate the effect chains were last built for.
+    fx_sr: f32,
 }
 
 /// The settings that change the impulse response of a Space Designer (not Predelay, Dry, Wet,
@@ -214,7 +216,39 @@ fn chain_of(inserts: &[Insert], sample_rate: f32) -> Box<Chain> {
         inserts
             .iter()
             .map(|i| {
-                if i.hosted != 0 {
+                // VST plugins are disabled in this build; treat any VST insert as passthrough.
+                if i.vst2_id != 0 || i.vst3_id.is_some() {
+                    return Fx::new(prowave_engine::FxKind::Plugin, [0.0; prowave_engine::MAX_FX_PARAMS], i.bypass, sample_rate);
+                }
+                if i.vst2_id != 0 {
+                    crate::vst2_host::fx(i.vst2_id, i.bypass, sample_rate)
+                } else if let Some(class_id) = i.vst3_id {
+                    let hex: String = class_id.iter().map(|b| format!("{b:02X}")).collect();
+                    let id = format!("vst3:{hex}");
+                    let mut fx = Fx::new(prowave_engine::FxKind::Plugin, [0.0; prowave_engine::MAX_FX_PARAMS], i.bypass, sample_rate);
+                    let inst_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nova_vst3_host::instantiate(&id)));
+                    match inst_result {
+                        Ok(Ok(mut plugin)) => {
+                            let prep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                plugin.prepare(sample_rate, prowave_engine::plugin::PLUGIN_BLOCK, 2);
+                            }));
+                            if prep.is_ok() {
+                                let rst = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    plugin.reset();
+                                }));
+                                if rst.is_ok() {
+                                    fx.set_plugin(Box::new(NovaVst {
+                                        id: id.clone(),
+                                        plugin: Some(plugin),
+                                        failed: false,
+                                    }));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    fx
+                } else if i.hosted != 0 {
                     crate::hosted_plugins::fx(i.hosted, i.bypass, sample_rate)
                 } else {
                     let mut fx = Fx::new(i.kind, i.params, i.bypass, sample_rate);
@@ -231,6 +265,84 @@ fn chain_of(inserts: &[Insert], sample_rate: f32) -> Box<Chain> {
             })
             .collect(),
     ))
+}
+
+/// Adapter that lets a `nova-vst3-host` plug-in run in the engine as a [`BlockEffect`].
+/// The plug-in is instantiated lazily on the audio thread, so a plug-in that is not
+/// thread-safe across the main/audio boundary does not crash the host.
+struct NovaVst {
+    id: String,
+    plugin: Option<Box<dyn nova_dsp::Plugin>>,
+    failed: bool,
+}
+
+impl prowave_engine::plugin::BlockEffect for NovaVst {
+    fn set_param(&mut self, _index: usize, _norm: f32) {}
+
+    fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
+        let n = in_l.len();
+        // Pass through first, so a failing plugin leaves the sound unchanged.
+        out_l[..n].copy_from_slice(in_l);
+        out_r[..n].copy_from_slice(in_r);
+        if n == 0 || self.failed { return; }
+        if let Some(plugin) = &mut self.plugin {
+            let frames = n;
+            let mut ok = false;
+            let mut result: Option<[Vec<f32>; 2]> = None;
+            std::thread::scope(|s| {
+                let handle = std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(s, || {
+                        let mut v0 = out_l[..n].to_vec();
+                        let mut v1 = out_r[..n].to_vec();
+                        let mut io_vecs = [v0, v1];
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            plugin.process(&mut io_vecs, frames);
+                        }));
+                        if r.is_ok() { Some(io_vecs) } else { None }
+                    })
+                    .unwrap();
+                if let Ok(Some(returned)) = handle.join() {
+                    result = Some(returned);
+                    ok = true;
+                }
+            });
+            if ok {
+                if let Some(returned) = result {
+                    out_l[..n].copy_from_slice(&returned[0][..n]);
+                    out_r[..n].copy_from_slice(&returned[1][..n]);
+                }
+            } else {
+                self.failed = true;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(p) = &mut self.plugin {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.reset();
+            }));
+        }
+    }
+
+    fn latency_samples(&self) -> usize {
+        0
+    }
+
+    fn boxed_clone(&self) -> Option<Box<dyn prowave_engine::plugin::BlockEffect>> {
+        None
+    }
+
+    fn set_offline(&mut self, offline: bool) {
+        if let Some(p) = &mut self.plugin {
+            p.set_offline(offline);
+        }
+    }
+
+    fn takes_settings(&self) -> bool {
+        false
+    }
 }
 
 /// How much of a lane's value is the VCA's: only a fader lane adds the VCA's level.
@@ -736,6 +848,7 @@ impl EngineSync {
             automation: Vec::new(),
             retry: false,
             plugin_rev: crate::hosted_plugins::revision(),
+            fx_sr: 0.0,
         };
         sync.push(p);
         sync
@@ -1050,7 +1163,8 @@ impl EngineSync {
         // A plug-in that was missing and is installed now is only in the engine once the chains
         // that use it are built again: those are rebuilt although their kinds did not change.
         let relinked = revision != self.plugin_rev;
-        if !self.sync_master_fx(p, sr, relinked) {
+        let sr_changed = self.fx_sr != sr;
+        if !self.sync_master_fx(p, sr, relinked, sr_changed) {
             return;
         }
         for i in 0..n {
@@ -1059,13 +1173,15 @@ impl EngineSync {
                 .get(i)
                 .filter(|_| i < MAX_TRACKS)
                 .map_or(&[], |t| &t.inserts);
-            let rebuild = relinked && want.iter().any(|x| x.hosted != 0);
+            let has_vst = want.iter().any(|x| x.vst3_id.is_some() || x.vst2_id != 0);
+            let rebuild = (relinked && want.iter().any(|x| x.hosted != 0))
+                || (sr_changed && has_vst);
             let same_kinds = !rebuild
                 && self.fx[i].len() == want.len()
                 && self.fx[i]
                     .iter()
                     .zip(want)
-                    .all(|(a, b)| a.kind == b.kind && a.plugin == b.plugin && a.hosted == b.hosted);
+                    .all(|(a, b)| a.kind == b.kind && a.plugin == b.plugin && a.hosted == b.hosted && a.vst3_id == b.vst3_id && a.vst2_id == b.vst2_id);
             if !same_kinds {
                 let chain = chain_of(want, sr);
                 if !self.send(Command::SetInserts {
@@ -1150,21 +1266,23 @@ impl EngineSync {
             }
         }
         self.plugin_rev = revision;
+        self.fx_sr = sr;
     }
 
     /// The effects of the Stereo Out strip, sent like a track's: a new chain when the kinds
     /// change (or a hosted plug-in was found again, see `sync_strips`), else the changed
     /// settings. Returns false when the engine's queue was full.
-    fn sync_master_fx(&mut self, p: &Project, sr: f32, relinked: bool) -> bool {
+    fn sync_master_fx(&mut self, p: &Project, sr: f32, relinked: bool, sr_changed: bool) -> bool {
         let want = &p.master_inserts;
-        let rebuild = relinked && want.iter().any(|x| x.hosted != 0);
+        let has_vst = want.iter().any(|x| x.vst3_id.is_some() || x.vst2_id != 0);
+        let rebuild = (relinked && want.iter().any(|x| x.hosted != 0)) || (sr_changed && has_vst);
         let same_kinds = !rebuild
             && self.master_fx.len() == want.len()
             && self
                 .master_fx
                 .iter()
                 .zip(want)
-                .all(|(a, b)| a.kind == b.kind && a.plugin == b.plugin && a.hosted == b.hosted);
+                .all(|(a, b)| a.kind == b.kind && a.plugin == b.plugin && a.hosted == b.hosted && a.vst3_id == b.vst3_id && a.vst2_id == b.vst2_id);
         if !same_kinds {
             if !self.send(Command::SetMasterInserts(chain_of(want, sr))) {
                 return false;

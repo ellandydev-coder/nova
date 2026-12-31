@@ -55,7 +55,7 @@ mod clap;
 mod lv2;
 #[cfg(target_os = "macos")]
 mod mac;
-#[cfg(any(unix, windows))]
+#[cfg(any(all(unix, not(target_os = "android")), windows))]
 mod sandbox;
 mod song_position;
 mod vst3;
@@ -425,7 +425,7 @@ impl LocalProcessor {
 #[derive(Clone)]
 enum Kind {
     Local(LocalInstance),
-    #[cfg(any(unix, windows))]
+    #[cfg(any(all(unix, not(target_os = "android")), windows))]
     Remote(Arc<sandbox::Remote>),
 }
 
@@ -436,7 +436,7 @@ pub struct Instance(Kind);
 
 enum ProcessorKind {
     Local(LocalProcessor),
-    #[cfg(any(unix, windows))]
+    #[cfg(any(all(unix, not(target_os = "android")), windows))]
     Remote(sandbox::RemoteProcessor),
 }
 
@@ -448,7 +448,7 @@ impl Clone for Processor {
     fn clone(&self) -> Self {
         Processor(match &self.0 {
             ProcessorKind::Local(p) => ProcessorKind::Local(p.clone()),
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             ProcessorKind::Remote(p) => ProcessorKind::Remote(p.clone()),
         })
     }
@@ -458,7 +458,7 @@ macro_rules! each {
     ($self:expr, $x:ident => $body:expr) => {
         match &$self.0 {
             Kind::Local($x) => $body,
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             Kind::Remote($x) => $body,
         }
     };
@@ -469,7 +469,7 @@ impl Instance {
     pub(crate) fn local(&self) -> Option<&LocalInstance> {
         match &self.0 {
             Kind::Local(local) => Some(local),
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             Kind::Remote(_) => None,
         }
     }
@@ -522,7 +522,7 @@ impl Instance {
     pub fn processor(&self) -> Processor {
         Processor(match &self.0 {
             Kind::Local(x) => ProcessorKind::Local(x.processor()),
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             Kind::Remote(x) => ProcessorKind::Remote(sandbox::RemoteProcessor::new(x)),
         })
     }
@@ -533,7 +533,7 @@ impl Instance {
     pub fn crashed(&self) -> bool {
         match &self.0 {
             Kind::Local(_) => false,
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             Kind::Remote(x) => x.crashed(),
         }
     }
@@ -543,7 +543,7 @@ impl Instance {
     pub fn has_editor(&self) -> bool {
         match &self.0 {
             Kind::Local(_) => false,
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             Kind::Remote(x) => x.has_editor(),
         }
     }
@@ -553,7 +553,7 @@ impl Instance {
     pub fn open_editor(&self, title: &str, bypassed: bool) {
         match &self.0 {
             Kind::Local(_) => {}
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             Kind::Remote(x) => x.open_editor(title, bypassed),
         }
         let _ = (title, bypassed);
@@ -562,7 +562,7 @@ impl Instance {
     pub fn close_editor(&self) {
         match &self.0 {
             Kind::Local(_) => {}
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             Kind::Remote(x) => x.close_editor(),
         }
     }
@@ -571,7 +571,7 @@ impl Instance {
     pub fn editor_open(&self) -> bool {
         match &self.0 {
             Kind::Local(_) => false,
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             Kind::Remote(x) => x.editor_open(),
         }
     }
@@ -581,7 +581,7 @@ impl Instance {
     pub fn take_power_click(&self) -> bool {
         match &self.0 {
             Kind::Local(_) => false,
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             Kind::Remote(x) => x.take_power_click(),
         }
     }
@@ -593,7 +593,7 @@ impl Processor {
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         match &mut self.0 {
             ProcessorKind::Local(p) => p.process(left, right),
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             ProcessorKind::Remote(p) => p.process(left, right),
         }
     }
@@ -604,7 +604,7 @@ impl Processor {
     pub fn set_position(&mut self, pos: &SongPosition) {
         match &mut self.0 {
             ProcessorKind::Local(p) => p.set_position(pos),
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             ProcessorKind::Remote(p) => p.set_position(pos),
         }
     }
@@ -614,7 +614,7 @@ impl Processor {
     pub fn set_param_norm(&mut self, index: usize, norm: f32) {
         match &mut self.0 {
             ProcessorKind::Local(p) => p.set_param_norm(index, norm),
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             ProcessorKind::Remote(p) => p.set_param_norm(index, norm),
         }
     }
@@ -622,7 +622,7 @@ impl Processor {
     pub fn latency_samples(&self) -> usize {
         match &self.0 {
             ProcessorKind::Local(p) => p.latency_samples(),
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             ProcessorKind::Remote(p) => p.latency_samples(),
         }
     }
@@ -631,7 +631,7 @@ impl Processor {
     pub fn reset(&mut self) {
         match &mut self.0 {
             ProcessorKind::Local(p) => p.reset(),
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             ProcessorKind::Remote(p) => p.reset(),
         }
     }
@@ -645,7 +645,7 @@ impl Processor {
         let _ = offline;
         match &mut self.0 {
             ProcessorKind::Local(_) => {}
-            #[cfg(any(unix, windows))]
+            #[cfg(any(all(unix, not(target_os = "android")), windows))]
             ProcessorKind::Remote(p) => p.set_offline(offline),
         }
     }
@@ -794,13 +794,13 @@ pub fn load_sandboxed(
     max_block: usize,
     program: &Path,
 ) -> Result<Instance, Error> {
-    #[cfg(any(unix, windows))]
+    #[cfg(any(all(unix, not(target_os = "android")), windows))]
     {
         let block = max_block.clamp(1, sandbox::MAX_BLOCK);
         sandbox::Remote::start(info, sample_rate, block, program)
             .map(|remote| Instance(Kind::Remote(remote)))
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(any(all(unix, not(target_os = "android")), windows)))]
     {
         let _ = program;
         load(info, sample_rate, max_block)
@@ -810,7 +810,7 @@ pub fn load_sandboxed(
 /// When the arguments are those of a plug-in's own process ([`HOST_ARG`]), runs it and never
 /// returns; otherwise returns at once. A program passed to [`load_sandboxed`] calls this first.
 pub fn serve_if_requested(args: &[std::ffi::OsString]) {
-    #[cfg(any(unix, windows))]
+    #[cfg(any(all(unix, not(target_os = "android")), windows))]
     if let Some(at) = args.iter().position(|a| a == HOST_ARG) {
         sandbox::serve(&args[at + 1..]);
     }

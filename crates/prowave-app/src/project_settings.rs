@@ -28,10 +28,11 @@ pub enum SettingsTab {
     Tuning,
     Audio,
     Midi,
+    Vst,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         Self::General,
         Self::Synchronization,
         Self::Metronome,
@@ -39,6 +40,7 @@ impl SettingsTab {
         Self::Tuning,
         Self::Audio,
         Self::Midi,
+        Self::Vst,
     ];
 
     /// The tab a menu entry opens ("Metronome…" opens the Metronome tab).
@@ -51,6 +53,7 @@ impl SettingsTab {
             "Tuning…" => Self::Tuning,
             "Audio…" => Self::Audio,
             "MIDI…" => Self::Midi,
+            "VST…" => Self::Vst,
             _ => return None,
         })
     }
@@ -64,6 +67,7 @@ impl SettingsTab {
             Self::Tuning => tr("Tuning"),
             Self::Audio => tr("Audio"),
             Self::Midi => tr("MIDI"),
+            Self::Vst => tr("VST"),
         }
         .to_string()
     }
@@ -102,6 +106,7 @@ pub fn show(ctx: &egui::Context, p: &mut Project, s: &mut crate::UiState) {
                 SettingsTab::Tuning => tuning(ui, p),
                 SettingsTab::Audio => audio(ui, s),
                 SettingsTab::Midi => midi(ui, p, &mut s.midi_panic),
+                SettingsTab::Vst => vst(ui, s),
             }
         });
     s.settings_tab = open.then_some(tab);
@@ -366,6 +371,92 @@ fn row_label(ui: &mut egui::Ui, text: &str) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.label(text);
     });
+}
+
+fn vst(ui: &mut egui::Ui, s: &mut crate::UiState) {
+    ui.label(tr("VST plug-ins are disabled in this build."));
+    return;
+    let _ = (ui, s);
+    ui.label(tr("VST plug-in folders"));
+    let mut remove: Option<usize> = None;
+    for (idx, folder) in s.vst_folders.clone().iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(folder.display().to_string());
+            if ui.button(tr("Remove")).clicked() {
+                remove = Some(idx);
+            }
+        });
+    }
+    if let Some(idx) = remove {
+        s.vst_folders.remove(idx);
+        crate::vst_prefs::save(&s.vst_folders);
+    }
+    if ui.button(tr("Add Folder")).clicked() {
+        if let Some(folder) = crate::rfd::FileDialog::new().pick_folder() {
+            if !s.vst_folders.iter().any(|f| f == &folder) {
+                s.vst_folders.push(folder);
+                crate::vst_prefs::save(&s.vst_folders);
+            }
+        }
+    }
+    ui.separator();
+    if ui.button(tr("Scan Plug-ins")).clicked() {
+        s.vst_plugins = nova_vst3_host::scan_paths(&s.vst_folders);
+        s.vst2_plugins.clear();
+        for folder in &s.vst_folders {
+            collect_dlls(folder, &mut s.vst2_plugins);
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(tr("Search"));
+        ui.add(egui::TextEdit::singleline(&mut s.vst_search).desired_width(200.0));
+    });
+    ui.separator();
+    let query = s.vst_search.trim().to_lowercase();
+    egui::ScrollArea::vertical()
+        .max_height(260.0)
+        .show(ui, |ui| {
+            for plug in &s.vst_plugins {
+                if !query.is_empty() && !plug.name.to_lowercase().contains(&query) {
+                    continue;
+                }
+                ui.label(format!("[VST3] {} — {}", plug.name, plug.path.display()));
+            }
+            for path in &s.vst2_plugins {
+                let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+                if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                    continue;
+                }
+                ui.label(format!("[VST2] {} — {}", name, path.display()));
+            }
+        });
+    if s.vst_plugins.is_empty() {
+        ui.weak(tr("No plug-ins scanned yet."));
+    }
+}
+
+fn collect_dlls(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten().take(10000) {
+            let path = entry.path();
+            if path.is_dir() {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("vst3"))
+                {
+                    continue;
+                }
+                collect_dlls(&path, out);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            {
+                out.push(path);
+            }
+        }
+    }
 }
 
 fn midi(ui: &mut egui::Ui, p: &mut Project, panic: &mut bool) {

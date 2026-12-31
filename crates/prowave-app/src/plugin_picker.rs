@@ -45,7 +45,7 @@ static CLAP_CACHE: std::sync::OnceLock<Vec<nova_clap_host::ClapDescriptor>> = st
 
 /// The cached list of scanned VST3 plugins on the system.
 pub fn get_vst3_plugins() -> &'static [nova_vst3_host::Vst3Descriptor] {
-    VST3_CACHE.get_or_init(nova_vst3_host::scan)
+    &[]
 }
 
 /// The cached list of scanned CLAP plugins on the system.

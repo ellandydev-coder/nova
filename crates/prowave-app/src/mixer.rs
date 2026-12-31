@@ -107,6 +107,14 @@ pub struct MixerView {
     pub(crate) plugin_view_override: Option<PluginUiMode>,
     /// The hosted plug-in whose own window was asked for (see `fx_ui`).
     pub plugin_editor: Option<crate::fx_ui::EditorWindow>,
+    /// A VST3 (nova) plug-in instance whose native editor is open (see `fx_ui`).
+    pub vst3_instance: Option<Box<dyn nova_dsp::Plugin>>,
+    pub vst3_slot: Option<(usize, usize)>,
+    pub vst3_opened: bool,
+    pub vst3_error: Option<String>,
+    pub vst2_slot: Option<(usize, usize)>,
+    pub vst2_opened: bool,
+    pub vst2_error: Option<String>,
 }
 
 /// A channel strip's effects, sends, level and pan, as Copy Channel Strip keeps them.
@@ -146,6 +154,13 @@ impl MixerView {
             preferred_plugin_ui: PluginUiMode::default(),
             plugin_view_override: None,
             plugin_editor: None,
+            vst3_instance: None,
+            vst3_slot: None,
+            vst3_opened: false,
+            vst3_error: None,
+            vst2_slot: None,
+            vst2_opened: false,
+            vst2_error: None,
         }
     }
 }

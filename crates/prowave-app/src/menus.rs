@@ -72,6 +72,7 @@ const SUBMENUS: &[(&str, &[&str])] = &[
             "Tuning…",
             "Audio…",
             "MIDI…",
+            "VST…",
         ],
     ),
     ("Movie", &["Open Movie…", "Remove Movie"]),

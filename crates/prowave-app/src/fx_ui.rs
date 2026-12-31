@@ -114,6 +114,128 @@ pub fn show(ctx: &egui::Context, p: &mut Project, s: &mut UiState, meters: &Mete
     // One plug-in window at a time, as in Logic with its Link button on: another slot's
     // window takes the place of the one that was open.
     forget_editor(s, (insert.hosted != 0).then_some(insert.hosted));
+    if insert.vst2_id != 0 {
+        let vst2_id = insert.vst2_id;
+        if s.mixer.vst2_slot != Some((ti, slot)) {
+            crate::vst2_host::close_editor(vst2_id);
+            s.mixer.vst2_opened = false;
+            s.mixer.vst2_error = None;
+            s.mixer.vst2_slot = Some((ti, slot));
+        }
+        if !s.mixer.vst2_opened {
+            match crate::vst2_host::open_editor(vst2_id) {
+                Ok(()) => {
+                    s.mixer.vst2_opened = true;
+                }
+                Err(e) => {
+                    s.mixer.vst2_error = Some(e);
+                    s.mixer.vst2_opened = true;
+                }
+            }
+        }
+        let mut open = true;
+        let mut close_requested = false;
+        let title = if master {
+            format!("{} · {}", tr("Stereo Out"), insert.name())
+        } else {
+            format!("{} · {}", p.tracks[ti].name, insert.name())
+        };
+        egui::Window::new(title)
+            .id(egui::Id::new(("vst2_window", ti, slot)))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some(err) = &s.mixer.vst2_error {
+                    ui.colored_label(egui::Color32::RED, err);
+                } else {
+                    ui.label(tr("The plug-in's own window is open."));
+                }
+                if ui.button(tr("Close")).clicked() {
+                    close_requested = true;
+                }
+            });
+        if close_requested {
+            open = false;
+        }
+        if !open {
+            crate::vst2_host::close_editor(vst2_id);
+            s.mixer.vst2_opened = false;
+            s.mixer.vst2_slot = None;
+            s.mixer.vst2_error = None;
+            s.mixer.fx_window = None;
+        }
+        return;
+    }
+    if let Some(class_id) = insert.vst3_id {
+        // VST3 plug-in (nova-vst3-host): open its own (factory) editor window.
+        if s.mixer.vst3_slot != Some((ti, slot)) {
+            if let Some(mut inst) = s.mixer.vst3_instance.take() {
+                inst.close_editor();
+            }
+            s.mixer.vst3_opened = false;
+            s.mixer.vst3_error = None;
+            s.mixer.vst3_slot = Some((ti, slot));
+        }
+        if !s.mixer.vst3_opened {
+            let hex: String = class_id.iter().map(|b| format!("{b:02X}")).collect();
+            let id = format!("vst3:{hex}");
+            match nova_vst3_host::instantiate(&id) {
+                Ok(mut inst) => {
+                    let owner = if master {
+                        tr("Stereo Out").to_string()
+                    } else {
+                        p.tracks[ti].name.clone()
+                    };
+                    match inst.open_editor() {
+                        Ok(()) => {
+                            s.mixer.vst3_instance = Some(inst);
+                            s.mixer.vst3_opened = true;
+                        }
+                        Err(e) => {
+                            s.mixer.vst3_error = Some(e);
+                            s.mixer.vst3_opened = true;
+                        }
+                    }
+                }
+                Err(e) => {
+                    s.mixer.vst3_error = Some(e.to_string());
+                    s.mixer.vst3_opened = true;
+                }
+            }
+        }
+        let mut open = true;
+        let mut close_requested = false;
+        let title = if master {
+            format!("{} · {}", tr("Stereo Out"), insert.name())
+        } else {
+            format!("{} · {}", p.tracks[ti].name, insert.name())
+        };
+        egui::Window::new(title)
+            .id(egui::Id::new(("vst3_window", ti, slot)))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some(err) = &s.mixer.vst3_error {
+                    ui.colored_label(egui::Color32::RED, err);
+                } else {
+                    ui.label(tr("The plug-in's own window is open."));
+                }
+                if ui.button(tr("Close")).clicked() {
+                    close_requested = true;
+                }
+            });
+        if close_requested {
+            open = false;
+        }
+        if !open {
+            if let Some(mut inst) = s.mixer.vst3_instance.take() {
+                inst.close_editor();
+            }
+            s.mixer.vst3_opened = false;
+            s.mixer.vst3_slot = None;
+            s.mixer.vst3_error = None;
+            s.mixer.fx_window = None;
+        }
+        return;
+    }
     if insert.hosted != 0 {
         plugin_window(ctx, p, s, ti, slot, insert);
         return;

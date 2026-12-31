@@ -7,7 +7,7 @@
 //! Menu entries that are not implemented yet are shown disabled.
 use crate::i18n::{tr, trf};
 use crate::model::HeaderPart;
-use crate::model::{Project, Region, Track, TrackKind, STACK_COLOR};
+use crate::model::{Insert, Project, Region, Track, TrackKind, STACK_COLOR};
 use crate::ruler_marks::{ruler_marks, MarkLevel, BAR_FONT, BEAT_FONT, DIVISION_FONT};
 use crate::track_icons::{draw_icon, track_icon};
 use crate::widgets::{
@@ -3340,6 +3340,7 @@ fn header(
     state: HeaderState,
     picked: &mut Option<CtxAction>,
     stackable: bool,
+    fx_toggle: &mut bool,
 ) -> egui::Response {
     let HeaderState {
         peaks,
@@ -3483,6 +3484,7 @@ fn header(
         g.text(fx_rect.center(), Align2::CENTER_CENTER, "+FX", FontId::proportional(10.0), Color32::from_gray(0xd0));
         if fx_resp.clicked() {
             p.selected_track = i;
+            *fx_toggle = true;
         }
     }
 
@@ -3599,6 +3601,7 @@ fn master_strip(ui: &mut Ui, p: &mut Project, rect: Rect, meters: &crate::mixer:
 pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer::Meters) {
     // Regions removed or moved by an undo or a track change are no longer selected.
     s.tracks.prune(p);
+    let fx_was_open = s.fx_panel_open;
     let rec_targets: Vec<(usize, usize)> = s
         .rec
         .target()
@@ -4528,6 +4531,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
     // ---- headers
     let gh = ui.painter_at(headers);
     gh.rect_filled(headers, 0.0, Color32::from_gray(0x3a));
+    let mut fx_toggle = false;
     for (i, &(top, row_h)) in rows.iter().enumerate() {
         if row_h <= 0.0 {
             continue;
@@ -4545,7 +4549,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
             picked: v.track_extra.contains(&i),
         };
         let stackable = v.selected_tracks(p).len() >= 2;
-        let resp = header(ui, &gh, p, i, hdr, state, &mut picked, stackable);
+        let resp = header(ui, &gh, p, i, hdr, state, &mut picked, stackable, &mut fx_toggle);
         // Shift and Command keep the other selected tracks; a right-click on an unselected
         // track selects it alone, as Logic does.
         if resp.clicked() && !crate::widgets::context_click(&resp) {
@@ -4838,6 +4842,146 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
             head_c,
             Stroke::new(1.0, edge_c),
         ));
+    }
+
+    if fx_toggle {
+        s.fx_panel_open = !s.fx_panel_open;
+    }
+
+    // Floating FX search panel.
+    if s.fx_panel_open {
+        let ctx = ui.ctx().clone();
+        let screen = ctx.viewport_rect();
+        let width = 320.0_f32;
+        let height = 320.0_f32;
+        let pos = pos2(screen.right() - width - 20.0, screen.top() + 60.0);
+        let mut panel_rect = Rect::NOTHING;
+        // VST plugins are disabled in this build; only internal effects are shown.
+        let vst3_list: Vec<nova_vst3_host::Vst3Descriptor> = Vec::new();
+        let vst2_list: Vec<std::path::PathBuf> = Vec::new();
+        let _ = s;
+        let query = s.fx_search.trim().to_lowercase();
+        egui::Area::new(egui::Id::new("fx_panel_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::BLACK)
+                    .stroke(Stroke::new(1.0, Color32::from_gray(0x6a)))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.set_min_height(height);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("🔍").color(Color32::WHITE).size(16.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut s.fx_search)
+                                    .desired_width(width - 40.0)
+                                    .hint_text("Buscar..."),
+                            );
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(height - 60.0)
+                            .show(ui, |ui| {
+                                // Built-in effects.
+                                for kind in prowave_engine::FxKind::ALL {
+                                    if !query.is_empty()
+                                        && !kind.name().to_lowercase().contains(&query)
+                                    {
+                                        continue;
+                                    }
+                                    if ui.button(kind.name()).clicked() {
+                                        if let Some(t) =
+                                            p.tracks.get_mut(p.selected_track)
+                                        {
+                                            if t.inserts.len()
+                                                < prowave_engine::MAX_INSERTS
+                                            {
+                                                t.inserts.push(
+                                                    crate::model::Insert::new(kind),
+                                                );
+                                            }
+                                        }
+                                        s.fx_panel_open = false;
+                                    }
+                                }
+                                // VST3 plugins.
+                                for plug in &vst3_list {
+                                    if !query.is_empty()
+                                        && !plug.name.to_lowercase().contains(&query)
+                                        && !plug.vendor.to_lowercase().contains(&query)
+                                    {
+                                        continue;
+                                    }
+                                    let label = format!("{} [VST3]", plug.name);
+                                    if ui.button(label).clicked() {
+                                        if let Some(id) =
+                                            nova_vst3_host::parse_id(&plug.id)
+                                        {
+                                            if let Some(t) =
+                                                p.tracks.get_mut(p.selected_track)
+                                            {
+                                                if t.inserts.len()
+                                                    < prowave_engine::MAX_INSERTS
+                                                {
+                                                    t.inserts.push(
+                                                        crate::model::Insert::new_vst3(id),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        s.fx_panel_open = false;
+                                    }
+                                }
+                                // VST2 (.dll) plugins (listed only).
+                                for path in &vst2_list {
+                                    let name = path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("?");
+                                    if !query.is_empty()
+                                        && !name.to_lowercase().contains(&query)
+                                    {
+                                        continue;
+                                    }
+                                    let label = format!("{} [VST2]", name);
+                                    if ui.button(label).clicked() {
+                                        let id = crate::vst2_host::add(path);
+                                        if let Some(t) =
+                                            p.tracks.get_mut(p.selected_track)
+                                        {
+                                            if t.inserts.len()
+                                                < prowave_engine::MAX_INSERTS
+                                            {
+                                                t.inserts.push(
+                                                    crate::model::Insert::new_vst2(id),
+                                                );
+                                            }
+                                        }
+                                        s.fx_panel_open = false;
+                                    }
+                                }
+                            });
+                    });
+                panel_rect = ui.min_rect();
+            });
+        // Update panel_rect from area? min_rect may be inner; approximate using fixed pos + size.
+        let panel_rect = Rect::from_min_size(pos, vec2(width, height));
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            s.fx_panel_open = false;
+        }
+        if fx_was_open {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.any_click()
+                    && i.pointer
+                        .hover_pos()
+                        .map(|p| !panel_rect.contains(p))
+                        .unwrap_or(false)
+            });
+            if clicked_outside {
+                s.fx_panel_open = false;
+            }
+        }
     }
 }
 

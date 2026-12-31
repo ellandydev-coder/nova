@@ -7,6 +7,8 @@ mod apple_loops;
 mod aria_track;
 mod aria_voice;
 mod audio_prefs;
+mod vst_prefs;
+mod vst2_host;
 mod audio_rec;
 mod automation;
 mod bench;
@@ -339,6 +341,18 @@ pub struct UiState {
     pub saved_projects_open: bool,
     /// Whether the floating notes panel ("Bloc / Notas") is open.
     pub notes_panel_open: bool,
+    /// Whether the floating FX search panel is open.
+    pub fx_panel_open: bool,
+    /// Text in the FX search panel.
+    pub fx_search: String,
+    /// Folders the user chose for VST plug-ins.
+    pub vst_folders: Vec<std::path::PathBuf>,
+    /// Plug-ins found in those folders.
+    pub vst_plugins: Vec<nova_vst3_host::Vst3Descriptor>,
+    /// VST2 (.dll) files found in those folders.
+    pub vst2_plugins: Vec<std::path::PathBuf>,
+    /// Search text for the VST list.
+    pub vst_search: String,
     /// Whether the BPM field on the control bar is being typed into.
     pub bpm_editing: bool,
     /// Text buffer for the BPM field while editing.
@@ -475,6 +489,12 @@ impl UiState {
             home_screen: true,
             saved_projects_open: false,
             notes_panel_open: false,
+            fx_panel_open: false,
+            fx_search: String::new(),
+            vst_folders: Vec::new(),
+            vst_plugins: Vec::new(),
+            vst2_plugins: Vec::new(),
+            vst_search: String::new(),
             bpm_editing: false,
             bpm_edit_buf: String::new(),
             ui_scale: 1.0,
@@ -2007,6 +2027,7 @@ fn top_bar(ui: &mut egui::Ui, p: &mut Project, s: &mut UiState) {
 fn start_engine(
     prefs: &audio_prefs::AudioPrefs,
 ) -> Result<prowave_engine::Engine, prowave_engine::EngineError> {
+    #[cfg(target_os = "windows")]
     if let Some(id) = prefs.device.as_deref() {
         if id.starts_with("asio:") {
             let sr = prefs.sample_rate.map(|n| n as f64).unwrap_or(48000.0);
@@ -2525,7 +2546,7 @@ pub fn run_desktop() -> eframe::Result {
             let mut audio_error = None;
             let mut midi_out = None;
             let prefs = audio_prefs::AudioPrefs::load();
-            let sync = match open_output(&prefs) {
+            let mut sync = match open_output(&prefs) {
                 Ok((e, fell_back)) => {
                     if fell_back {
                         audio_error = Some(
@@ -2560,6 +2581,7 @@ pub fn run_desktop() -> eframe::Result {
                 project,
                 ui: UiState {
                     audio_prefs: prefs,
+                    vst_folders: Vec::new(),
                     home_screen: !(shots_dir.is_some() || shot_out.is_some() || bench_out.is_some()),
                     ..UiState::new()
                 },
@@ -2764,6 +2786,7 @@ pub fn run_desktop() -> eframe::Result {
                     app.import(std::path::Path::new(arg), &cc.egui_ctx);
                 }
             }
+
             Ok(Box::new(app))
         }),
     );
@@ -2916,6 +2939,7 @@ pub fn run_android(app: android_activity::AndroidApp) -> eframe::Result {
             app.ui.show_mixer = true;
             app.ui.show_library = false;
             app.ui.show_inspector = true;
+
 
             Ok(Box::new(app))
         }),
