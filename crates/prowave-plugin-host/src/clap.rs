@@ -995,6 +995,8 @@ impl Backend for ClapBackend {
         let handle = match parent {
             #[cfg(target_os = "macos")]
             EditorParent::Cocoa(view) => view,
+            #[cfg(windows)]
+            EditorParent::Win32(hwnd) => hwnd,
             #[cfg(target_os = "linux")]
             EditorParent::X11 { window, .. } => {
                 ClapX11Window(window as std::os::raw::c_ulong).handle()

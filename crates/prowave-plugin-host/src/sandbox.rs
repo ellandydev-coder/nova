@@ -331,11 +331,15 @@ enum EditorOs {
     Linux,
     #[cfg(any(test, target_os = "macos"))]
     Macos,
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(any(test, windows))]
+    Windows,
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     Other,
 }
 
 fn editor_os() -> EditorOs {
+    #[cfg(windows)]
+    { EditorOs::Windows }
     #[cfg(target_os = "linux")]
     {
         EditorOs::Linux
@@ -344,7 +348,7 @@ fn editor_os() -> EditorOs {
     {
         EditorOs::Macos
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         EditorOs::Other
     }
@@ -365,7 +369,9 @@ fn editor_capable(os: EditorOs, display_available: bool, has_view: bool) -> bool
         EditorOs::Linux => display_available,
         #[cfg(any(test, target_os = "macos"))]
         EditorOs::Macos => true,
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(any(test, windows))]
+        EditorOs::Windows => true,
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         EditorOs::Other => false,
     }
 }
@@ -400,6 +406,12 @@ struct AudioSide {
     position: crate::SongPosition,
 }
 
+#[cfg(windows)]
+enum UiRequest {
+    Command(String),
+    Text(usize, f32),
+}
+
 /// A plug-in running in its own process, seen from Pro Wave.
 pub(crate) struct Remote {
     info: PluginInfo,
@@ -409,6 +421,8 @@ pub(crate) struct Remote {
     /// The plug-in's wording of each parameter, for the position it was asked at.
     texts: Mutex<HashMap<usize, (u32, String)>>,
     pipes: Mutex<Pipes>,
+    #[cfg(windows)]
+    ui: Option<std::sync::mpsc::Sender<UiRequest>>,
     map: Map,
     wake: Wake,
     audio: UnsafeCell<AudioSide>,
@@ -525,7 +539,11 @@ impl Remote {
             *known = values;
         }
         mirror.latency.store(latency, Ordering::Relaxed);
-        Ok(Arc::new(Remote {
+        #[cfg(windows)]
+        let (tx, rx) = std::sync::mpsc::channel();
+        let remote = Arc::new(Remote {
+            #[cfg(windows)]
+            ui: (info.format == crate::Format::Vst3).then_some(tx),
             info: info.clone(),
             params,
             has_editor,
@@ -541,7 +559,32 @@ impl Remote {
                 offline: false,
                 position: crate::SongPosition::default(),
             }),
-        }))
+        });
+        // The editor can run a modal loop or stall during attach. Never wait for its
+        // pipe or a pending state snapshot on the app's UI thread. Preserve command order.
+        #[cfg(windows)]
+        if remote.ui.is_some() {
+            let weak = Arc::downgrade(&remote);
+            std::thread::spawn(move || {
+                for request in rx {
+                    let Some(host) = weak.upgrade() else { break };
+                    match request {
+                        UiRequest::Command(line) => { host.send(&line, false); }
+                        UiRequest::Text(index, value) => { host.fetch_text(index, value); }
+                    }
+                }
+            });
+        }
+        Ok(remote)
+    }
+
+    fn notify_ui(&self, line: String) {
+        #[cfg(windows)]
+        if let Some(tx) = &self.ui {
+            let _ = tx.send(UiRequest::Command(line));
+            return;
+        }
+        self.send(&line, false);
     }
 
     /// Sends one line; with `answer`, waits for the process's answer to it.
@@ -586,7 +629,7 @@ impl Remote {
         if let Ok(mut values) = self.mirror.values.lock() {
             values[index] = norm;
         }
-        self.send(&format!("set\t{index}\t{norm}"), false);
+        self.notify_ui(format!("set\t{index}\t{norm}"));
     }
 
     pub(crate) fn param_text(&self, index: usize) -> String {
@@ -601,6 +644,19 @@ impl Remote {
                 }
             }
         }
+        #[cfg(windows)]
+        if let Some(tx) = &self.ui {
+            let label = format!("{:.1}%", value * 100.0);
+            if let Ok(mut texts) = self.texts.lock() {
+                texts.insert(index, (value.to_bits(), label.clone()));
+            }
+            let _ = tx.send(UiRequest::Text(index, value));
+            return label;
+        }
+        self.fetch_text(index, value)
+    }
+
+    fn fetch_text(&self, index: usize, value: f32) -> String {
         let text = self
             .send(&format!("text\t{index}\t{value}"), true)
             .and_then(|answer| answer.strip_prefix("ok\t").map(str::to_string))
@@ -638,11 +694,11 @@ impl Remote {
 
     pub(crate) fn open_editor(&self, title: &str, bypassed: bool) {
         let power = u8::from(!bypassed);
-        self.send(&format!("editor\topen\t{power}\t{}", field(title)), false);
+        self.notify_ui(format!("editor\topen\t{power}\t{}", field(title)));
     }
 
     pub(crate) fn close_editor(&self) {
-        self.send("editor\tclose", false);
+        self.notify_ui("editor\tclose".into());
     }
 
     pub(crate) fn editor_open(&self) -> bool {
@@ -926,20 +982,22 @@ fn serve_audio(map: &Map, wake: &Wake, mut processor: crate::LocalProcessor, blo
 type EditorWindow = crate::mac::Window;
 #[cfg(target_os = "linux")]
 type EditorWindow = crate::x11::Window;
+#[cfg(windows)]
+type EditorWindow = crate::win32::Window;
 
 /// The plug-in's main thread, called again and again: Pro Wave's requests, then what changed.
 struct Server {
     instance: crate::Instance,
     out: Arc<Out>,
     requests: Receiver<String>,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux")), allow(dead_code))]
     name: String,
     latency: usize,
     /// Parameters Pro Wave just set: the plug-in may still report the old position for a
     /// moment, which must not travel back as a move.
     quiet: HashMap<usize, Instant>,
     last_tick: Instant,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     window: Option<EditorWindow>,
 }
 
@@ -1001,7 +1059,7 @@ impl Server {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn editor(&mut self, open: bool, power: bool, title: &str) {
         let Some(local) = self.instance.local().cloned() else {
             return;
@@ -1011,8 +1069,8 @@ impl Server {
                 // The macOS window cannot fail to open; the X11 one can (no display).
                 #[cfg(target_os = "macos")]
                 let window = crate::mac::Window::new(&self.name);
-                #[cfg(target_os = "linux")]
-                let Some(window) = crate::x11::Window::new(&self.name) else {
+                #[cfg(any(windows, target_os = "linux"))]
+                let Some(window) = EditorWindow::new(&self.name) else {
                     return;
                 };
                 let parent = {
@@ -1020,7 +1078,7 @@ impl Server {
                     {
                         crate::EditorParent::Cocoa(window.parent())
                     }
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(windows, target_os = "linux"))]
                     {
                         window.editor_parent()
                     }
@@ -1037,7 +1095,7 @@ impl Server {
                 window.set_title(title);
                 #[cfg(target_os = "macos")]
                 window.set_power(power);
-                #[cfg(target_os = "linux")]
+                #[cfg(any(windows, target_os = "linux"))]
                 let _ = power;
                 window.show();
                 self.out.line("e\teditor\t1");
@@ -1045,12 +1103,12 @@ impl Server {
         } else if self.window.is_some() {
             // X11 owns a display connection per window: detach the view and drop the connection
             // on close, so a later open gets a fresh one. AppKit keeps its window hidden.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             local.backend().main_editor_close();
             if let Some(window) = &self.window {
                 window.hide();
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 self.window = None;
             }
@@ -1058,10 +1116,12 @@ impl Server {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     fn editor(&mut self, _open: bool, _power: bool, _title: &str) {}
 
     fn tick(&mut self) {
+        #[cfg(windows)]
+        crate::win32::pump();
         loop {
             match self.requests.try_recv() {
                 Ok(line) => self.request(&line),
@@ -1089,7 +1149,7 @@ impl Server {
             self.latency = latency;
             self.out.line(&format!("e\tlatency\t{latency}"));
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             #[cfg(target_os = "linux")]
             if let Some(window) = &self.window {
@@ -1118,6 +1178,8 @@ impl Server {
 /// The plug-in's process: loads the plug-in named by `args` (what [`Remote::start`] passes) and
 /// serves it until Pro Wave closes the pipe. Never returns.
 pub(crate) fn serve(args: &[OsString]) -> ! {
+    #[cfg(windows)]
+    crate::win32::initialize();
     let out = Arc::new(Out::take());
     let text = |i: usize| {
         args.get(i)
@@ -1198,7 +1260,7 @@ pub(crate) fn serve(args: &[OsString]) -> ! {
         latency,
         quiet: HashMap::new(),
         last_tick: Instant::now(),
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         window: None,
     };
     #[cfg(target_os = "macos")]
@@ -1220,5 +1282,7 @@ mod tests {
         assert!(!editor_capable(EditorOs::Linux, false, true));
         assert!(!editor_capable(EditorOs::Linux, true, false));
         assert!(editor_capable(EditorOs::Macos, true, true));
+        assert!(editor_capable(EditorOs::Windows, false, true));
+        assert!(!editor_capable(EditorOs::Windows, true, false));
     }
 }

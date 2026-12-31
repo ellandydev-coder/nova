@@ -2473,11 +2473,9 @@ impl Backend for Vst3Backend {
     fn main_has_editor(&self) -> bool {
         // The view is made when it is first shown (making it needs the main thread's run
         // loop); until then a controller is taken to have one.
-        cfg!(any(target_os = "macos", target_os = "linux")) && !self.controller.is_null()
+        cfg!(any(windows, target_os = "macos", target_os = "linux")) && !self.controller.is_null()
     }
 
-    // On Windows `EditorParent` has no variants, so nothing can be opened and the rest is
-    // unreachable; it is still compiled there.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         allow(unreachable_code)
@@ -2486,6 +2484,8 @@ impl Backend for Vst3Backend {
         let (parent_view, platform): (*mut c_void, &CStr) = match parent {
             #[cfg(target_os = "macos")]
             crate::EditorParent::Cocoa(view) => (view, c"NSView"),
+            #[cfg(windows)]
+            crate::EditorParent::Win32(hwnd) => (hwnd, c"HWND"),
             #[cfg(target_os = "linux")]
             crate::EditorParent::X11 { window, .. } => {
                 (window as usize as *mut c_void, VST3_X11_PLATFORM)

@@ -38,6 +38,8 @@ use std::sync::{Arc, Mutex};
 /// from being handed to a Linux plug-in, and vice versa.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum EditorParent {
+    #[cfg(windows)]
+    Win32(*mut std::ffi::c_void),
     #[cfg(target_os = "macos")]
     Cocoa(*mut std::ffi::c_void),
     #[cfg(target_os = "linux")]
@@ -59,6 +61,8 @@ mod mac;
 mod sandbox;
 mod song_position;
 mod vst3;
+#[cfg(windows)]
+mod win32;
 
 pub use song_position::SongPosition;
 #[cfg(target_os = "linux")]
