@@ -35,7 +35,7 @@ impl PluginUiMode {
     }
 }
 
-/// The saved choice, or sliders when nothing is saved (or the file cannot be read).
+/// Prefer native Windows editors unless the user saved a different view.
 pub(crate) fn load() -> PluginUiMode {
     file().map_or_else(PluginUiMode::default, |f| {
         f.parent().map_or_else(PluginUiMode::default, load_from)
@@ -56,7 +56,7 @@ pub(crate) fn save(mode: PluginUiMode) {
 /// Reads the choice from `dir`, the config folder used by [`save_to`].
 pub(crate) fn load_from(dir: &Path) -> PluginUiMode {
     std::fs::read_to_string(dir.join("plugin-ui.txt")).map_or_else(
-        |_| PluginUiMode::default(),
+        |_| if cfg!(windows) { PluginUiMode::Editor } else { PluginUiMode::default() },
         |text| PluginUiMode::parse(&text),
     )
 }
